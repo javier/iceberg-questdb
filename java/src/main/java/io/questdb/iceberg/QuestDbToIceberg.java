@@ -2,27 +2,25 @@ package io.questdb.iceberg;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
+import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.TreeSet;
 
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
-import org.apache.iceberg.DeleteFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.MetricsConfig;
+import org.apache.iceberg.OverwriteFiles;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -41,33 +39,42 @@ import org.apache.iceberg.mapping.MappingUtil;
 import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.parquet.ParquetSchemaUtil;
 import org.apache.iceberg.parquet.ParquetUtil;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.parquet.hadoop.ParquetFileReader;
-import org.apache.parquet.hadoop.metadata.ParquetMetadata;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 
-import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
-import software.amazon.awssdk.services.s3.model.S3Object;
+import io.questdb.iceberg.ColdPartitions.ColdPartition;
 
 /**
- * Zero-copy register QuestDB cold-storage Parquet as an Iceberg table (Java edition).
+ * Zero-copy register QuestDB cold-storage Parquet as an Iceberg table, and keep it in sync (Java
+ * edition).
  *
- * <p>Mirrors the Python {@code questdb_to_iceberg.py}: it registers existing S3 Parquet in place
- * (no rewrite) via Iceberg's core append API, partitioned by hour(timestamp). Bucket, prefix,
- * region and warehouse are required; nothing site-specific is hardcoded. The table name is taken
- * from the prefix. Runs are incremental by default (add-only); {@code --prune} also deregisters
- * files that have vanished from S3 (a metadata-only {@link DeleteFiles} snapshot, no S3 data
- * touched), and {@code --rebuild} drops and re-registers everything from scratch.
+ * <p>Mirrors the Python {@code questdb_to_iceberg.py}: it registers existing S3 Parquet in place (no
+ * rewrite) via Iceberg's core API, partitioned by hour(timestamp). The QuestDB table, bucket, cold
+ * storage root, region and warehouse are required; nothing site-specific is hardcoded.
  *
- * <p>Unlike PyIceberg, the Java reference implementation can keep nanosecond timestamps and UUIDs
- * as native Iceberg types:
+ * <p>Which files to register comes from QuestDB, not from listing the bucket (see {@link
+ * ColdPartitions}). QuestDB Enterprise cold storage gives every uploaded version of a partition a
+ * key of its own, moves a partition to a new key when it is re-uploaded or its late rows are
+ * compacted, and garbage collects the old key after {@code cold.storage.gc.partition.grace.period}
+ * (30 minutes by default). Partitions uploaded before QuestDB Enterprise 5.0 keep their Hive-style
+ * keys, and both layouts coexist in one table. Each run makes the Iceberg table match QuestDB in a
+ * single snapshot: new files are added, files QuestDB no longer serves are removed, and a partition
+ * that moved has its old file removed and its new file added in the same {@link OverwriteFiles}
+ * commit. Removing a file only edits Iceberg metadata; nothing in the QuestDB bucket is ever written
+ * or deleted. {@code --dry-run} prints the plan, {@code --rebuild} drops the Iceberg table first.
+ *
+ * <p>Run it more often than the garbage collection grace period: once QuestDB deletes an object
+ * that Iceberg still references, queries over that partition fail until the next sync. Rows that
+ * arrive after a partition went cold are in no object until QuestDB compacts them.
+ *
+ * <p>Unlike PyIceberg, the Java reference implementation can keep nanosecond timestamps and UUIDs as
+ * native Iceberg types:
  * <ul>
  *   <li>{@code --timestamp-mode v3} (default v2): create a format-version-3 table and keep
  *       {@code timestamp_ns}; {@code v2} downcasts ns to microsecond {@code timestamptz} for broad
@@ -85,12 +92,14 @@ public final class QuestDbToIceberg {
 
   enum TsMode { V2, V3 }
 
+  private static final long MICROS_PER_HOUR = 3_600_000_000L;
+
   // ---- the only AWS-specific boundary: credentials come from the default SDK chain ----
   // Auth is resolved by the AWS SDK default provider chain (env vars, shared config, SSO,
   // instance/role). With --profile we set the AWS profile system property so the chain (incl.
   // SSO) uses it; run `aws sso login --profile <p>` first. Swap this if you authenticate
-  // differently (e.g. build an explicit AwsCredentialsProvider and pass it to the S3 client /
-  // S3FileIO via the `client.credentials-provider` property).
+  // differently (e.g. build an explicit AwsCredentialsProvider and pass it to S3FileIO via the
+  // `client.credentials-provider` property).
   static void applyProfile(String profile) {
     if (profile != null && !profile.isEmpty()) {
       System.setProperty("aws.profile", profile);
@@ -101,16 +110,22 @@ public final class QuestDbToIceberg {
     Args a = Args.parse(argv);
     applyProfile(a.profile);
 
-    TableIdentifier id = TableIdentifier.of(Namespace.of(a.namespace), tableNameFromPrefix(a.prefix));
+    TableIdentifier id = TableIdentifier.of(Namespace.of(a.namespace), a.table);
 
-    // 1) list files
-    List<String> files;
-    try (S3Client s3 = S3Client.builder().region(Region.of(a.region)).build()) {
-      files = listParquet(s3, a.bucket, a.prefix);
+    // 1) the files that make up the table: QuestDB's current objects, or a listing of --prefix
+    Map<String, ColdPartition> wanted;
+    if (a.root != null) {
+      List<ColdPartition> partitions = ColdPartitions.fetch(a.questdb, a.table);
+      System.out.println("QuestDB table " + a.table + ": " + ColdPartitions.summarize(partitions));
+      wanted = ColdPartitions.currentFiles(partitions, ColdPartitions.rootUri(a.bucket, a.root));
+    } else {
+      wanted = ColdPartitions.listedFiles(listParquet(a.bucket, a.prefix, a.region));
+      System.out.println("s3://" + a.bucket + "/" + a.prefix.replaceAll("^/+|/+$", "") + "/: "
+          + wanted.size() + " parquet files");
     }
-    System.out.println("Found " + files.size() + " parquet files under s3://" + a.bucket + "/" + a.prefix);
-    if (files.isEmpty()) {
-      System.err.println("No files matched. Check --bucket/--prefix.");
+    if (wanted.isEmpty() && !a.allowEmpty) {
+      System.err.println("No registrable files for this table; refusing to sync "
+          + "(check --table / --prefix, or pass --allow-empty to empty the Iceberg table).");
       System.exit(1);
     }
 
@@ -120,40 +135,7 @@ public final class QuestDbToIceberg {
     org.apache.iceberg.aws.s3.S3FileIO io = new org.apache.iceberg.aws.s3.S3FileIO();
     io.initialize(ioProps);
 
-    // 2) build the Iceberg schema from one file (uuid logical -> uuid, ns -> timestamp_ns or us)
-    MessageType parquetSchema = readParquetSchema(io, files.get(0));
-    boolean sourceHasNs = hasNanoTimestamp(parquetSchema);
-    Schema schema = buildSchema(parquetSchema, a.mode);
-    String formatVersion = (a.mode == TsMode.V2) ? "2" : "3";
-
-    System.out.println("\n--- inferred iceberg schema (mode " + a.mode + ", format-version " + formatVersion + ") ---");
-    System.out.println(schema);
-    // In v2 mode the ns timestamp column is labelled microsecond while the Parquet bytes stay
-    // nanosecond, so footer min/max would be written ~1000x too large. Suppress those bounds.
-    Set<Integer> suppressBounds = new HashSet<>();
-    if (sourceHasNs) {
-      if (a.mode == TsMode.V2) {
-        System.out.println("WARNING: source has nanosecond timestamps but v2 has no ns type. The column is "
-            + "labelled microsecond over nanosecond bytes: row reads are engine-dependent and min/max bounds "
-            + "are unreliable, so this tool drops the ns timestamp bounds. Prefer --timestamp-mode v3 for ns "
-            + "sources; use v2 only for already-microsecond tables or v3-incapable readers.");
-        for (org.apache.parquet.schema.Type pf : parquetSchema.getFields()) {
-          LogicalTypeAnnotation lta = pf.getLogicalTypeAnnotation();
-          if (lta instanceof TimestampLogicalTypeAnnotation ts
-              && ts.getUnit() == LogicalTypeAnnotation.TimeUnit.NANOS) {
-            Types.NestedField fld = schema.findField(pf.getName());
-            if (fld != null) {
-              suppressBounds.add(fld.fieldId());
-            }
-          }
-        }
-      } else {
-        System.out.println("note: source has nanosecond timestamps; v3 mode keeps them native as timestamp_ns "
-            + "(lossless; readers must support Iceberg v3 nanosecond timestamps).");
-      }
-    }
-
-    // 3) catalog: local JDBC (SQLite) backend, metadata in the S3 warehouse
+    // 2) catalog: local JDBC (SQLite) backend, metadata in the warehouse
     Map<String, String> catProps = new HashMap<>();
     catProps.put(CatalogProperties.URI, jdbcUri(a.catalogDb));
     catProps.put(CatalogProperties.WAREHOUSE_LOCATION, a.warehouse);
@@ -169,41 +151,90 @@ public final class QuestDbToIceberg {
       }
     }
 
-    if (a.rebuild && catalog.tableExists(id)) {
-      System.out.println("--rebuild: dropping existing table (S3 data left intact)");
+    if (a.rebuild && !a.dryRun && catalog.tableExists(id)) {
+      System.out.println("--rebuild: dropping existing Iceberg table (S3 data left intact)");
       catalog.dropTable(id, false); // drop, not purge
     }
 
-    Table table;
-    if (catalog.tableExists(id)) {
-      table = catalog.loadTable(id);
-    } else {
-      PartitionSpec spec = PartitionSpec.builderFor(schema).hour(a.tsCol).build();
-      Map<String, String> tableProps = new HashMap<>();
-      tableProps.put(TableProperties.FORMAT_VERSION, formatVersion);
-      table = catalog.createTable(id, schema, spec, tableProps);
-      // QuestDB files carry no Iceberg field IDs, so reads must fall back to a
-      // name mapping. Build it from the COMMITTED schema (table.schema()), not the
-      // pre-commit `schema`: createTable reassigns fresh field IDs, and the
-      // renumbering hits nested list/map element IDs in particular. A mapping
-      // built from the pre-commit schema would point those nested columns at
-      // stale IDs, so they bind to nothing and read back as all-null (top-level
-      // scalar IDs happen to survive, which is why only nested columns break).
-      table.updateProperties()
-          .set(TableProperties.DEFAULT_NAME_MAPPING,
-              NameMappingParser.toJson(MappingUtil.create(table.schema())))
-          .commit();
-      System.out.println("created " + id);
+    // 3) plan: diff QuestDB's current objects against the registered files
+    Table table = catalog.tableExists(id) ? catalog.loadTable(id) : null;
+    Map<String, DataFile> registered = registeredFiles(table);
+    List<String> toAdd = new ArrayList<>(new TreeSet<>(wanted.keySet()));
+    toAdd.removeAll(registered.keySet());
+    List<String> toRemove = new ArrayList<>(new TreeSet<>(registered.keySet()));
+    toRemove.removeAll(wanted.keySet());
+    System.out.println("Iceberg " + id + ": " + registered.size() + " files registered, "
+        + toAdd.size() + " to add, " + toRemove.size() + " to remove");
+    for (String p : toAdd) {
+      ColdPartition cp = wanted.get(p);
+      String where = cp.timestampMicros() == Long.MIN_VALUE ? ""
+          : "partition " + Instant.ofEpochSecond(0, cp.timestampMicros() * 1000L) + ", ";
+      System.out.println("  + " + p + "  (" + where + cp.state() + ")");
+    }
+    for (String p : toRemove) {
+      System.out.println("  - " + p);
+    }
+    if (a.dryRun) {
+      System.out.println("--dry-run: nothing committed");
+      return;
+    }
+    // With gc.enabled=false, snapshot expiry refuses to run instead of deleting data files no
+    // snapshot references any more. Every file this tool removes is still QuestDB's object (in its
+    // garbage collection grace period, or pinned by a QuestDB backup), so Iceberg must never delete it.
+    if (table != null && !"false".equals(table.properties().get(TableProperties.GC_ENABLED))) {
+      table.updateProperties().set(TableProperties.GC_ENABLED, "false").commit();
+      System.out.println("set " + TableProperties.GC_ENABLED + "=false (protects QuestDB's files from snapshot expiry)");
     }
 
-    // 4) incremental zero-copy registration (+ optional prune of vanished files)
-    int added = registerNewFiles(table, io, files, suppressBounds);
-    System.out.println(added == 0 ? "nothing to do; table is up to date" : "registered " + added + " new files");
-    if (a.prune) {
-      // --prune turns the run into a full sync against the current S3 listing: registerNewFiles
-      // already added (S3 - registered); now deregister (registered - S3) so partitions QuestDB
-      // dropped from cold storage stop dangling in the manifest. Metadata only; no S3 data deleted.
-      deregisterMissingFiles(table, files);
+    if (toAdd.isEmpty() && toRemove.isEmpty()) {
+      System.out.println("nothing to do; table is up to date");
+    } else {
+      // QuestDB open source embeds 0-based Parquet field IDs; Iceberg reads such files by ID, which
+      // would not match the table's IDs. Refuse rather than register columns that bind wrongly.
+      for (String path : toAdd) {
+        if (hasFieldIds(readParquetSchema(io, path))) {
+          System.err.println(path + " embeds Parquet field IDs, which Iceberg cannot register in place. QuestDB "
+              + "open source writes them into its Parquet (FORMAT PARQUET tables, CONVERT PARTITION TO PARQUET, "
+              + "REST exports). Copy the partitions with python/copy_without_field_ids.py instead.");
+          System.exit(1);
+        }
+      }
+      // 4) build the Iceberg schema from one file (uuid logical -> uuid, ns -> timestamp_ns or us)
+      String sample = toAdd.isEmpty() ? new TreeSet<>(wanted.keySet()).first() : toAdd.get(0);
+      MessageType parquetSchema = readParquetSchema(io, sample);
+      boolean sourceHasNs = hasNanoTimestamp(parquetSchema);
+
+      if (table == null) {
+        Schema schema = buildSchema(parquetSchema, a.mode);
+        String formatVersion = (a.mode == TsMode.V2) ? "2" : "3";
+        System.out.println("\n--- inferred iceberg schema (mode " + a.mode + ", format-version " + formatVersion + ") ---");
+        System.out.println(schema);
+        PartitionSpec spec = PartitionSpec.builderFor(schema).hour(a.tsCol).build();
+        Map<String, String> tableProps = new HashMap<>();
+        tableProps.put(TableProperties.FORMAT_VERSION, formatVersion);
+        tableProps.put(TableProperties.GC_ENABLED, "false");
+        table = catalog.createTable(id, schema, spec, tableProps);
+        // QuestDB files carry no Iceberg field IDs, so reads must fall back to a
+        // name mapping. Build it from the COMMITTED schema (table.schema()), not the
+        // pre-commit `schema`: createTable reassigns fresh field IDs, and the
+        // renumbering hits nested list/map element IDs in particular. A mapping
+        // built from the pre-commit schema would point those nested columns at
+        // stale IDs, so they bind to nothing and read back as all-null (top-level
+        // scalar IDs happen to survive, which is why only nested columns break).
+        table.updateProperties()
+            .set(TableProperties.DEFAULT_NAME_MAPPING,
+                NameMappingParser.toJson(MappingUtil.create(table.schema())))
+            .commit();
+        System.out.println("created " + id);
+      }
+
+      Set<Integer> suppressBounds = nanoBoundsToSuppress(parquetSchema, table.schema(), sourceHasNs, table);
+      List<DataFile> newFiles = new ArrayList<>();
+      for (String path : toAdd) {
+        newFiles.add(dataFile(table, io, path, wanted.get(path), a.tsCol, suppressBounds));
+      }
+      commit(table, newFiles, toRemove, registered);
+      System.out.println("committed: added " + toAdd.size() + ", removed " + toRemove.size());
     }
 
     // 5) validation
@@ -220,7 +251,7 @@ public final class QuestDbToIceberg {
         totalRows += t.file().recordCount();
         fileCount++;
         if (samplePaths.size() < 3) {
-          samplePaths.add(t.file().path().toString());
+          samplePaths.add(t.file().location());
         }
       }
     }
@@ -247,33 +278,184 @@ public final class QuestDbToIceberg {
 
   // ----------------------------------------------------------------------------------------
 
-  static List<String> listParquet(S3Client s3, String bucket, String prefix) {
-    List<String> out = new ArrayList<>();
-    String token = null;
-    do {
-      ListObjectsV2Request req = ListObjectsV2Request.builder()
-          .bucket(bucket).prefix(prefix).continuationToken(token).build();
-      ListObjectsV2Response resp = s3.listObjectsV2(req);
-      for (S3Object o : resp.contents()) {
-        if (o.key().endsWith("data.parquet")) {
-          out.add("s3://" + bucket + "/" + o.key());
-        }
+  static String jdbcUri(String catalogDb) {
+    return catalogDb.startsWith("jdbc:") ? catalogDb : "jdbc:sqlite:" + catalogDb;
+  }
+
+  /** Every data file the table currently references, by path. */
+  static Map<String, DataFile> registeredFiles(Table table) throws IOException {
+    Map<String, DataFile> out = new LinkedHashMap<>();
+    if (table == null) {
+      return out;
+    }
+    try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+      for (FileScanTask t : tasks) {
+        out.put(t.file().location(), t.file());
       }
-      token = Boolean.TRUE.equals(resp.isTruncated()) ? resp.nextContinuationToken() : null;
-    } while (token != null);
-    Collections.sort(out);
+    }
     return out;
   }
 
-  static String tableNameFromPrefix(String prefix) {
-    String last = prefix.replaceAll("/+$", "");
-    last = last.substring(last.lastIndexOf('/') + 1);
-    int tilde = last.indexOf('~');
-    return tilde >= 0 ? last.substring(0, tilde) : last;
+  /**
+   * Add and remove files in one snapshot. A pure addition is a fast append; anything that removes
+   * a file is an {@link OverwriteFiles} that names the exact {@link DataFile}s, so a partition that
+   * moved to a new object is swapped atomically and no data is ever rewritten.
+   */
+  static void commit(Table table, List<DataFile> add, List<String> remove, Map<String, DataFile> registered) {
+    if (remove.isEmpty()) {
+      AppendFiles append = table.newAppend();
+      add.forEach(append::appendFile);
+      append.commit();
+      return;
+    }
+    OverwriteFiles overwrite = table.newOverwrite();
+    for (String path : remove) {
+      overwrite.deleteFile(registered.get(path));
+    }
+    add.forEach(overwrite::addFile);
+    overwrite.commit();
   }
 
-  static String jdbcUri(String catalogDb) {
-    return catalogDb.startsWith("jdbc:") ? catalogDb : "jdbc:sqlite:" + catalogDb;
+  /**
+   * Build the Iceberg data file for one QuestDB object. The hour(timestamp) partition value comes
+   * from QuestDB's partition start, not from the object key (new keys carry no date segments), and
+   * is checked against the file's own timestamp bounds: a file spanning more than one hour (a table
+   * partitioned by DAY or coarser) cannot be registered under an hour() spec and stops the run.
+   */
+  static DataFile dataFile(Table table, FileIO io, String path, ColdPartition partition, String tsCol,
+      Set<Integer> suppressBounds) {
+    PartitionSpec spec = table.spec();
+    InputFile in = io.newInputFile(path);
+    Metrics metrics = ParquetUtil.fileMetrics(in, MetricsConfig.forTable(table), MappingUtil.create(table.schema()));
+    long hour = partition.timestampMicros() == Long.MIN_VALUE
+        ? hourFromBounds(table.schema(), metrics, tsCol, path, suppressBounds)
+        : Math.floorDiv(partition.timestampMicros(), MICROS_PER_HOUR);
+    checkWithinHour(table.schema(), metrics, tsCol, hour, path, suppressBounds);
+    if (!suppressBounds.isEmpty()) {
+      metrics = withoutBounds(metrics, suppressBounds);
+    }
+    PartitionData partitionData = new PartitionData(spec.partitionType());
+    partitionData.set(0, (int) hour);
+    return DataFiles.builder(spec)
+        .withPath(path)
+        .withFormat(FileFormat.PARQUET)
+        .withFileSizeInBytes(in.getLength())
+        .withMetrics(metrics)
+        .withPartition(partitionData)
+        .build();
+  }
+
+  /**
+   * The hour of a listed file, from the lower bound of its timestamp column (the --prefix source has
+   * no QuestDB partition start). In v2 mode a nanosecond column is labelled microsecond, so its bound
+   * is read as nanoseconds.
+   */
+  static long hourFromBounds(Schema schema, Metrics metrics, String tsCol, String path, Set<Integer> nanoAsMicros) {
+    Types.NestedField f = schema.findField(tsCol);
+    ByteBuffer lo = (f == null || metrics.lowerBounds() == null) ? null : metrics.lowerBounds().get(f.fieldId());
+    if (lo == null) {
+      throw new IllegalStateException(path + " has no min/max statistics for " + tsCol
+          + ", so its hour partition cannot be derived");
+    }
+    boolean nanos = f.type().typeId() == Type.TypeID.TIMESTAMP_NANO || nanoAsMicros.contains(f.fieldId());
+    return Math.floorDiv((Long) Conversions.fromByteBuffer(f.type(), lo), nanos ? MICROS_PER_HOUR * 1000L : MICROS_PER_HOUR);
+  }
+
+  /** True if any (nested) column carries an embedded Parquet field ID. */
+  static boolean hasFieldIds(org.apache.parquet.schema.Type t) {
+    if (t.getId() != null) {
+      return true;
+    }
+    if (!t.isPrimitive()) {
+      for (org.apache.parquet.schema.Type child : t.asGroupType().getFields()) {
+        if (hasFieldIds(child)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Every .parquet object under s3://bucket/prefix (the --prefix source). */
+  static List<String> listParquet(String bucket, String prefix, String region) {
+    List<String> out = new ArrayList<>();
+    String p = prefix.replaceAll("^/+|/+$", "") + "/";
+    try (software.amazon.awssdk.services.s3.S3Client s3 = software.amazon.awssdk.services.s3.S3Client.builder()
+        .region(software.amazon.awssdk.regions.Region.of(region)).build()) {
+      String token = null;
+      do {
+        var resp = s3.listObjectsV2(software.amazon.awssdk.services.s3.model.ListObjectsV2Request.builder()
+            .bucket(bucket).prefix(p).continuationToken(token).build());
+        for (var o : resp.contents()) {
+          if (o.key().endsWith(".parquet")) {
+            out.add("s3://" + bucket + "/" + o.key());
+          }
+        }
+        token = Boolean.TRUE.equals(resp.isTruncated()) ? resp.nextContinuationToken() : null;
+      } while (token != null);
+    }
+    java.util.Collections.sort(out);
+    return out;
+  }
+
+  /**
+   * Fail if the file's timestamp bounds leave the partition's hour. Skipped when bounds are absent,
+   * or unreliable: in v2 mode a nanosecond column is labelled microsecond, so its bounds (dropped
+   * from the manifest anyway) would decode ~1000x too large.
+   */
+  static void checkWithinHour(Schema schema, Metrics metrics, String tsCol, long hour, String path,
+      Set<Integer> unreliableBounds) {
+    Types.NestedField f = schema.findField(tsCol);
+    if (f == null || unreliableBounds.contains(f.fieldId())
+        || metrics.lowerBounds() == null || metrics.upperBounds() == null) {
+      return;
+    }
+    ByteBuffer lo = metrics.lowerBounds().get(f.fieldId());
+    ByteBuffer hi = metrics.upperBounds().get(f.fieldId());
+    if (lo == null || hi == null) {
+      return;
+    }
+    long divisor = f.type().typeId() == Type.TypeID.TIMESTAMP_NANO ? MICROS_PER_HOUR * 1000L : MICROS_PER_HOUR;
+    long loHour = Math.floorDiv((Long) Conversions.fromByteBuffer(f.type(), lo), divisor);
+    long hiHour = Math.floorDiv((Long) Conversions.fromByteBuffer(f.type(), hi), divisor);
+    if (loHour != hour || hiHour != hour) {
+      throw new IllegalStateException(path + " spans hours " + loHour + ".." + hiHour + " but its QuestDB "
+          + "partition starts in hour " + hour + "; only PARTITION BY HOUR tables fit the hour(" + tsCol
+          + ") spec");
+    }
+  }
+
+  /**
+   * In v2 mode the ns timestamp column is labelled microsecond while the Parquet bytes stay
+   * nanosecond, so footer min/max would be written ~1000x too large. Returns those field ids so
+   * their bounds are dropped.
+   */
+  static Set<Integer> nanoBoundsToSuppress(MessageType parquetSchema, Schema schema, boolean sourceHasNs, Table table) {
+    Set<Integer> suppress = new HashSet<>();
+    boolean v2 = table.schema().columns().stream().noneMatch(c -> c.type().typeId() == Type.TypeID.TIMESTAMP_NANO);
+    if (!sourceHasNs) {
+      return suppress;
+    }
+    if (v2) {
+      System.out.println("WARNING: source has nanosecond timestamps but v2 has no ns type. The column is "
+          + "labelled microsecond over nanosecond bytes: row reads are engine-dependent and min/max bounds "
+          + "are unreliable, so this tool drops the ns timestamp bounds. Prefer --timestamp-mode v3 for ns "
+          + "sources; use v2 only for already-microsecond tables or v3-incapable readers.");
+      for (org.apache.parquet.schema.Type pf : parquetSchema.getFields()) {
+        LogicalTypeAnnotation lta = pf.getLogicalTypeAnnotation();
+        if (lta instanceof TimestampLogicalTypeAnnotation ts
+            && ts.getUnit() == LogicalTypeAnnotation.TimeUnit.NANOS) {
+          Types.NestedField fld = schema.findField(pf.getName());
+          if (fld != null) {
+            suppress.add(fld.fieldId());
+          }
+        }
+      }
+    } else {
+      System.out.println("note: source has nanosecond timestamps; v3 mode keeps them native as timestamp_ns "
+          + "(lossless; readers must support Iceberg v3 nanosecond timestamps).");
+    }
+    return suppress;
   }
 
   static MessageType readParquetSchema(FileIO io, String path) throws IOException {
@@ -351,98 +533,6 @@ public final class QuestDbToIceberg {
     return false;
   }
 
-  private static final Pattern HIVE_HOUR =
-      Pattern.compile("year=(\\d+)/month=(\\d+)/day=(\\d+)/hour=(\\d+)");
-
-  /** Iceberg hour(timestamp) value (hours since epoch) read from a Hive path. */
-  static int hourOrdinal(String path) {
-    Matcher m = HIVE_HOUR.matcher(path);
-    if (!m.find()) {
-      throw new IllegalArgumentException("no year=/month=/day=/hour= partition in " + path);
-    }
-    long epochSec = OffsetDateTime.of(
-        Integer.parseInt(m.group(1)), Integer.parseInt(m.group(2)), Integer.parseInt(m.group(3)),
-        Integer.parseInt(m.group(4)), 0, 0, 0, ZoneOffset.UTC).toEpochSecond();
-    return (int) (epochSec / 3600L);
-  }
-
-  static int registerNewFiles(Table table, FileIO io, List<String> files, Set<Integer> suppressBounds)
-      throws IOException {
-    Set<String> existing = new HashSet<>();
-    try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
-      for (FileScanTask t : tasks) {
-        existing.add(t.file().path().toString());
-      }
-    }
-    List<String> toAdd = new ArrayList<>();
-    for (String f : files) {
-      if (!existing.contains(f)) {
-        toAdd.add(f);
-      }
-    }
-    System.out.println(existing.size() + " files already registered, " + toAdd.size() + " new");
-    if (toAdd.isEmpty()) {
-      return 0;
-    }
-
-    PartitionSpec spec = table.spec();
-    MetricsConfig metricsConfig = MetricsConfig.forTable(table);
-    org.apache.iceberg.mapping.NameMapping mapping = MappingUtil.create(table.schema());
-    AppendFiles append = table.newAppend();
-    for (String path : toAdd) {
-      InputFile in = io.newInputFile(path);
-      Metrics metrics = ParquetUtil.fileMetrics(in, metricsConfig, mapping);
-      if (!suppressBounds.isEmpty()) {
-        metrics = withoutBounds(metrics, suppressBounds);
-      }
-      PartitionData partition = new PartitionData(spec.partitionType());
-      partition.set(0, hourOrdinal(path));
-      DataFile dataFile = DataFiles.builder(spec)
-          .withPath(path)
-          .withFormat(FileFormat.PARQUET)
-          .withFileSizeInBytes(in.getLength())
-          .withMetrics(metrics)
-          .withPartition(partition)
-          .build();
-      append.appendFile(dataFile);
-    }
-    append.commit();
-    return toAdd.size();
-  }
-
-  /**
-   * Deregister files that are still in the table metadata but no longer exist under the S3 prefix
-   * (e.g. QuestDB dropped those cold-storage partitions). Removes only the Iceberg manifest
-   * references, via a {@link DeleteFiles} snapshot: it never deletes anything from S3 (the objects
-   * are already gone) and never rewrites data. This is the incremental counterpart to {@code
-   * --rebuild} for reconciling drops - surgical instead of drop-and-recreate.
-   */
-  static int deregisterMissingFiles(Table table, List<String> files) throws IOException {
-    table.refresh();
-    Set<String> present = new HashSet<>(files);
-    List<String> toRemove = new ArrayList<>();
-    try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
-      for (FileScanTask t : tasks) {
-        String path = t.file().path().toString();
-        if (!present.contains(path)) {
-          toRemove.add(path);
-        }
-      }
-    }
-    if (toRemove.isEmpty()) {
-      System.out.println("prune: no registered files missing from S3");
-      return 0;
-    }
-    DeleteFiles delete = table.newDelete();
-    for (String path : toRemove) {
-      delete.deleteFile(path);
-    }
-    delete.commit();
-    System.out.println("prune: deregistered " + toRemove.size()
-        + " files no longer in S3 (metadata only; no S3 data deleted)");
-    return toRemove.size();
-  }
-
   /** Copy of the metrics without lower/upper bounds for the given field ids (counts kept). */
   static Metrics withoutBounds(Metrics m, Set<Integer> ids) {
     Map<Integer, ByteBuffer> lower = m.lowerBounds() == null ? null : new HashMap<>(m.lowerBounds());
@@ -460,7 +550,10 @@ public final class QuestDbToIceberg {
   // ----------------------------------------------------------------------------------------
 
   static final class Args {
+    String questdb = System.getenv("QDB_CLIENT_CONF");
+    String table;
     String bucket;
+    String root;
     String prefix;
     String region;
     String warehouse;
@@ -471,14 +564,18 @@ public final class QuestDbToIceberg {
     TsMode mode = TsMode.V2;
     int sampleRows = 5;
     boolean rebuild = false;
-    boolean prune = false;
+    boolean dryRun = false;
+    boolean allowEmpty = false;
 
     static Args parse(String[] argv) {
       Args a = new Args();
       for (int i = 0; i < argv.length; i++) {
         String k = argv[i];
         switch (k) {
+          case "--questdb" -> a.questdb = argv[++i];
+          case "--table" -> a.table = argv[++i];
           case "--bucket" -> a.bucket = argv[++i];
+          case "--root" -> a.root = argv[++i];
           case "--prefix" -> a.prefix = argv[++i];
           case "--region" -> a.region = argv[++i];
           case "--warehouse" -> a.warehouse = argv[++i];
@@ -489,7 +586,8 @@ public final class QuestDbToIceberg {
           case "--timestamp-mode" -> a.mode = TsMode.valueOf(argv[++i].toUpperCase());
           case "--sample-rows" -> a.sampleRows = Integer.parseInt(argv[++i]);
           case "--rebuild" -> a.rebuild = true;
-          case "--prune" -> a.prune = true;
+          case "--dry-run" -> a.dryRun = true;
+          case "--allow-empty" -> a.allowEmpty = true;
           default -> {
             System.err.println("unknown argument: " + k);
             System.exit(2);
@@ -497,8 +595,18 @@ public final class QuestDbToIceberg {
         }
       }
       require(a.bucket, "--bucket");
-      require(a.prefix, "--prefix");
       require(a.region, "--region");
+      if ((a.root == null) == (a.prefix == null)) {
+        System.err.println("pass exactly one source: --root (QuestDB Enterprise cold storage, via "
+            + "table_cold_partitions()) or --prefix (Parquet you copied yourself)");
+        System.exit(2);
+      }
+      if (a.root != null) {
+        require(a.questdb, "--questdb (or the QDB_CLIENT_CONF environment variable)");
+        require(a.table, "--table");
+      } else if (a.table == null) {
+        a.table = ColdPartitions.tableNameFromPrefix(a.prefix);
+      }
       require(a.warehouse, "--warehouse");
       return a;
     }

@@ -23,9 +23,11 @@ analytics and simpler operations.
 
 ## Working with QuestDB data: where they differ
 
-QuestDB writes plain hive-partitioned Parquet
-(`year=/month=/day=/hour=/data.parquet`) with a few type quirks. The two formats
-handle those quirks differently.
+QuestDB writes plain Parquet, one object per partition version, with a few type
+quirks. From QuestDB Enterprise 5.0 the object keys are
+`<table~id>/<partition ts>-<seqTxn>-<metadata version>/data.parquet`; partitions
+uploaded earlier keep `year=/month=/day=/hour=/data.parquet`. The two formats
+handle the quirks differently.
 
 ### Timestamps (the big one)
 
@@ -35,12 +37,12 @@ column `isAdjustedToUTC=1`. `fx_trades` and `trades` are **nanosecond**;
 
 - **Iceberg v3** (the Java tool) keeps native **nanoseconds** — lossless.
   Iceberg v2 downcasts ns to microseconds.
-- **DuckLake** stores them at **microseconds**. This is forced, not chosen:
-  DuckDB has no nanosecond-*with-timezone* type, so it reads the UTC-adjusted ns
-  column as microsecond `TIMESTAMPTZ` and `add_data_files` only accepts that
-  type. The ns detail is real (most `fx_trades` rows carry sub-µs digits) and is
-  **not lost from storage** — Iceberg v3 and pyarrow still surface it; only
-  DuckDB's reader truncates.
+- **DuckLake** depends on the DuckDB version. DuckDB 2.0 has `TIMESTAMPTZ_NS` and
+  keeps the nanoseconds (verified on 2.0.1). DuckDB 1.5 had no
+  nanosecond-*with-timezone* type, so it read the UTC-adjusted ns column as
+  microsecond `TIMESTAMPTZ` and `add_data_files` only accepted that type. The ns
+  detail is real (most `fx_trades` rows carry sub-µs digits) and is **never lost
+  from storage** — Iceberg v3 and pyarrow surface it either way.
 
 ### UUID
 
@@ -62,23 +64,27 @@ UUID logical type.
 
 ### Partition churn (drop / add)
 
-QuestDB cold storage gains and loses hourly partitions over time. **Both formats
-support removing data files** (this is not an Iceberg limitation); the difference
-is the mechanism:
+QuestDB cold storage gains and loses partitions over time, and from QuestDB
+Enterprise 5.0 a partition also **moves** to a new object when it is re-uploaded or
+its late rows are compacted. **Both formats support removing data files** (this is
+not an Iceberg limitation); the difference is the mechanism:
 
-- **Iceberg**: a file is deregistered with a `DeleteFiles` snapshot (or an engine
-  `DELETE FROM` / `ALTER TABLE ... DROP PARTITION`), which drops the manifest
-  reference. Metadata only; the S3 object is not deleted. Surgical and cheap.
-- **DuckLake**: file references are catalog rows, but its supported removal paths
-  are snapshot expiry and orphan/compaction cleanup, with no per-file deregister.
-  So dropping a vanished reference is done by re-registering the surviving set.
+- **Iceberg**: a file is removed by naming it in an `OverwriteFiles` /
+  `DeleteFiles` snapshot, which drops the manifest reference. Metadata only; the
+  S3 object is not deleted. The old and new file of a moved partition swap in the
+  same snapshot. It works whether or not the object still exists.
+- **DuckLake**: there is no per-file deregister function, but a
+  `DELETE ... WHERE filename = '<path>'` that covers a whole file ends that file in
+  the catalog, provided data inlining is off. DuckDB 2.0 opens the file to do it,
+  so it fails once QuestDB has deleted the object; recovery is dropping and
+  re-registering the table.
 
-The two registrars in this repo both reconcile drops with **`--prune`**: a run
-lists S3, adds new files, and removes references to files no longer present -- the
-Java tool via a surgical `DeleteFiles`, the DuckLake tool by re-registering the
-survivors. `--prune` never deletes anything from S3; the vanished objects are
-already gone. `--rebuild` (Java) and `--fresh` (DuckLake catalog) remain the blunt
-full-reset options.
+All the registrars in this repo take the file list from QuestDB's
+`table_cold_partitions()` and sync both sides on every run, in one commit. None of
+them deletes anything from S3. `--rebuild` (Iceberg, DuckLake) and `--fresh`
+(DuckLake catalog) remain the blunt full-reset options. On DuckLake, never follow
+a sync or a rebuild with `ducklake_expire_snapshots` + `ducklake_cleanup_old_files`:
+cleanup deletes the files a sync ended, and after a rebuild also the live ones.
 
 ### Auth / tooling
 
@@ -91,14 +97,14 @@ full-reset options.
 
 The important part: **neither format copies or rewrites the data.** Both point at
 the exact same Parquet files in cold storage and record only metadata —
-Iceberg as manifests, DuckLake as catalog rows. QuestDB's plain hive-partitioned
-layout is what makes this possible, and it is not bound to either format.
+Iceberg as manifests, DuckLake as catalog rows. QuestDB's plain Parquet is what
+makes this possible, and it is not bound to either format.
 
 So the same bytes can be, simultaneously:
 
 - an Iceberg table (native ns via v3, broad engine reach), **and**
-- a DuckLake table (microsecond, simple local querying), **and**
-- just Parquet (`read_parquet('s3://.../**/*.parquet', hive_partitioning=true)`,
+- a DuckLake table (simple local querying; ns on DuckDB 2.0+), **and**
+- just Parquet (`read_parquet` over the paths `table_cold_partitions()` returns,
   no catalog at all).
 
 Pick the layer per use case; the cold storage underneath is one copy, untouched.
