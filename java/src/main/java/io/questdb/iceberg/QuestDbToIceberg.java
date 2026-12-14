@@ -112,14 +112,20 @@ public final class QuestDbToIceberg {
 
     TableIdentifier id = TableIdentifier.of(Namespace.of(a.namespace), a.table);
 
-    // 1) ask QuestDB for each partition's current object
-    List<ColdPartition> partitions = ColdPartitions.fetch(a.questdb, a.table);
-    System.out.println("QuestDB table " + a.table + ": " + ColdPartitions.summarize(partitions));
-    Map<String, ColdPartition> wanted =
-        ColdPartitions.currentFiles(partitions, ColdPartitions.rootUri(a.bucket, a.root));
+    // 1) the files that make up the table: QuestDB's current objects, or a listing of --prefix
+    Map<String, ColdPartition> wanted;
+    if (a.root != null) {
+      List<ColdPartition> partitions = ColdPartitions.fetch(a.questdb, a.table);
+      System.out.println("QuestDB table " + a.table + ": " + ColdPartitions.summarize(partitions));
+      wanted = ColdPartitions.currentFiles(partitions, ColdPartitions.rootUri(a.bucket, a.root));
+    } else {
+      wanted = ColdPartitions.listedFiles(listParquet(a.bucket, a.prefix, a.region));
+      System.out.println("s3://" + a.bucket + "/" + a.prefix.replaceAll("^/+|/+$", "") + "/: "
+          + wanted.size() + " parquet files");
+    }
     if (wanted.isEmpty() && !a.allowEmpty) {
-      System.err.println("QuestDB reports no registrable cold partitions for this table; refusing to sync "
-          + "(check --table, or pass --allow-empty to empty the Iceberg table).");
+      System.err.println("No registrable files for this table; refusing to sync "
+          + "(check --table / --prefix, or pass --allow-empty to empty the Iceberg table).");
       System.exit(1);
     }
 
@@ -161,8 +167,9 @@ public final class QuestDbToIceberg {
         + toAdd.size() + " to add, " + toRemove.size() + " to remove");
     for (String p : toAdd) {
       ColdPartition cp = wanted.get(p);
-      System.out.println("  + " + p + "  (partition " + Instant.ofEpochSecond(0, cp.timestampMicros() * 1000L)
-          + ", " + cp.state() + ")");
+      String where = cp.timestampMicros() == Long.MIN_VALUE ? ""
+          : "partition " + Instant.ofEpochSecond(0, cp.timestampMicros() * 1000L) + ", ";
+      System.out.println("  + " + p + "  (" + where + cp.state() + ")");
     }
     for (String p : toRemove) {
       System.out.println("  - " + p);
@@ -182,6 +189,16 @@ public final class QuestDbToIceberg {
     if (toAdd.isEmpty() && toRemove.isEmpty()) {
       System.out.println("nothing to do; table is up to date");
     } else {
+      // QuestDB open source embeds 0-based Parquet field IDs; Iceberg reads such files by ID, which
+      // would not match the table's IDs. Refuse rather than register columns that bind wrongly.
+      for (String path : toAdd) {
+        if (hasFieldIds(readParquetSchema(io, path))) {
+          System.err.println(path + " embeds Parquet field IDs, which Iceberg cannot register in place. QuestDB "
+              + "open source writes them into its Parquet (FORMAT PARQUET tables, CONVERT PARTITION TO PARQUET, "
+              + "REST exports). Copy the partitions with python/copy_without_field_ids.py instead.");
+          System.exit(1);
+        }
+      }
       // 4) build the Iceberg schema from one file (uuid logical -> uuid, ns -> timestamp_ns or us)
       String sample = toAdd.isEmpty() ? new TreeSet<>(wanted.keySet()).first() : toAdd.get(0);
       MessageType parquetSchema = readParquetSchema(io, sample);
@@ -310,7 +327,9 @@ public final class QuestDbToIceberg {
     PartitionSpec spec = table.spec();
     InputFile in = io.newInputFile(path);
     Metrics metrics = ParquetUtil.fileMetrics(in, MetricsConfig.forTable(table), MappingUtil.create(table.schema()));
-    long hour = Math.floorDiv(partition.timestampMicros(), MICROS_PER_HOUR);
+    long hour = partition.timestampMicros() == Long.MIN_VALUE
+        ? hourFromBounds(table.schema(), metrics, tsCol, path, suppressBounds)
+        : Math.floorDiv(partition.timestampMicros(), MICROS_PER_HOUR);
     checkWithinHour(table.schema(), metrics, tsCol, hour, path, suppressBounds);
     if (!suppressBounds.isEmpty()) {
       metrics = withoutBounds(metrics, suppressBounds);
@@ -324,6 +343,59 @@ public final class QuestDbToIceberg {
         .withMetrics(metrics)
         .withPartition(partitionData)
         .build();
+  }
+
+  /**
+   * The hour of a listed file, from the lower bound of its timestamp column (the --prefix source has
+   * no QuestDB partition start). In v2 mode a nanosecond column is labelled microsecond, so its bound
+   * is read as nanoseconds.
+   */
+  static long hourFromBounds(Schema schema, Metrics metrics, String tsCol, String path, Set<Integer> nanoAsMicros) {
+    Types.NestedField f = schema.findField(tsCol);
+    ByteBuffer lo = (f == null || metrics.lowerBounds() == null) ? null : metrics.lowerBounds().get(f.fieldId());
+    if (lo == null) {
+      throw new IllegalStateException(path + " has no min/max statistics for " + tsCol
+          + ", so its hour partition cannot be derived");
+    }
+    boolean nanos = f.type().typeId() == Type.TypeID.TIMESTAMP_NANO || nanoAsMicros.contains(f.fieldId());
+    return Math.floorDiv((Long) Conversions.fromByteBuffer(f.type(), lo), nanos ? MICROS_PER_HOUR * 1000L : MICROS_PER_HOUR);
+  }
+
+  /** True if any (nested) column carries an embedded Parquet field ID. */
+  static boolean hasFieldIds(org.apache.parquet.schema.Type t) {
+    if (t.getId() != null) {
+      return true;
+    }
+    if (!t.isPrimitive()) {
+      for (org.apache.parquet.schema.Type child : t.asGroupType().getFields()) {
+        if (hasFieldIds(child)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** Every .parquet object under s3://bucket/prefix (the --prefix source). */
+  static List<String> listParquet(String bucket, String prefix, String region) {
+    List<String> out = new ArrayList<>();
+    String p = prefix.replaceAll("^/+|/+$", "") + "/";
+    try (software.amazon.awssdk.services.s3.S3Client s3 = software.amazon.awssdk.services.s3.S3Client.builder()
+        .region(software.amazon.awssdk.regions.Region.of(region)).build()) {
+      String token = null;
+      do {
+        var resp = s3.listObjectsV2(software.amazon.awssdk.services.s3.model.ListObjectsV2Request.builder()
+            .bucket(bucket).prefix(p).continuationToken(token).build());
+        for (var o : resp.contents()) {
+          if (o.key().endsWith(".parquet")) {
+            out.add("s3://" + bucket + "/" + o.key());
+          }
+        }
+        token = Boolean.TRUE.equals(resp.isTruncated()) ? resp.nextContinuationToken() : null;
+      } while (token != null);
+    }
+    java.util.Collections.sort(out);
+    return out;
   }
 
   /**
@@ -482,6 +554,7 @@ public final class QuestDbToIceberg {
     String table;
     String bucket;
     String root;
+    String prefix;
     String region;
     String warehouse;
     String namespace = "questdb";
@@ -503,6 +576,7 @@ public final class QuestDbToIceberg {
           case "--table" -> a.table = argv[++i];
           case "--bucket" -> a.bucket = argv[++i];
           case "--root" -> a.root = argv[++i];
+          case "--prefix" -> a.prefix = argv[++i];
           case "--region" -> a.region = argv[++i];
           case "--warehouse" -> a.warehouse = argv[++i];
           case "--namespace" -> a.namespace = argv[++i];
@@ -520,11 +594,19 @@ public final class QuestDbToIceberg {
           }
         }
       }
-      require(a.questdb, "--questdb (or the QDB_CLIENT_CONF environment variable)");
-      require(a.table, "--table");
       require(a.bucket, "--bucket");
-      require(a.root, "--root");
       require(a.region, "--region");
+      if ((a.root == null) == (a.prefix == null)) {
+        System.err.println("pass exactly one source: --root (QuestDB Enterprise cold storage, via "
+            + "table_cold_partitions()) or --prefix (Parquet you copied yourself)");
+        System.exit(2);
+      }
+      if (a.root != null) {
+        require(a.questdb, "--questdb (or the QDB_CLIENT_CONF environment variable)");
+        require(a.table, "--table");
+      } else if (a.table == null) {
+        a.table = ColdPartitions.tableNameFromPrefix(a.prefix);
+      }
       require(a.warehouse, "--warehouse");
       return a;
     }

@@ -33,7 +33,10 @@ final class ColdPartitions {
 
   private ColdPartitions() {}
 
-  /** One row of table_cold_partitions(): partition start in microseconds, state, object key. */
+  /**
+   * One row of table_cold_partitions(): partition start in microseconds, state, object key. For the
+   * --prefix source, timestampMicros is {@link Long#MIN_VALUE} (unknown) and state is "listed".
+   */
   record ColdPartition(long timestampMicros, String state, long seqTxn, String path) {}
 
   /**
@@ -126,6 +129,39 @@ final class ColdPartitions {
       }
     }
     return files;
+  }
+
+  /** A QuestDB Enterprise 5.0+ cold storage base key: {@code <table~id>/<partition ts>-<seqTxn>-<metadata version>/data.parquet}. */
+  static final java.util.regex.Pattern ENTERPRISE_BASE_KEY =
+      java.util.regex.Pattern.compile("[^/]+~\\d+/\\d+-\\d+-\\d+/data\\.parquet$");
+
+  /**
+   * The --prefix source: every listed Parquet file is the table, with no partition timestamp (the
+   * hour comes from the file's own footer). Refuses QuestDB Enterprise 5.0+ cold storage keys: there
+   * a partition can have several objects at once, and only table_cold_partitions() says which one is
+   * current.
+   */
+  static Map<String, ColdPartition> listedFiles(List<String> uris) {
+    for (String u : uris) {
+      if (ENTERPRISE_BASE_KEY.matcher(u).find()) {
+        throw new IllegalStateException("files under the prefix use QuestDB Enterprise cold storage keys, e.g. "
+            + u + ". Listing cannot tell the current object of a partition from a replaced one. Use the QuestDB "
+            + "source instead (--root and --questdb / QDB_CLIENT_CONF).");
+      }
+    }
+    Map<String, ColdPartition> files = new LinkedHashMap<>();
+    for (String u : uris) {
+      files.put(u, new ColdPartition(Long.MIN_VALUE, "listed", -1L, u));
+    }
+    return files;
+  }
+
+  /** Last path segment of a prefix, cut at '~id' (cold_storage/market_data~699 -> market_data). */
+  static String tableNameFromPrefix(String prefix) {
+    String last = prefix.replaceAll("/+$", "");
+    last = last.substring(last.lastIndexOf('/') + 1);
+    int tilde = last.indexOf('~');
+    return tilde >= 0 ? last.substring(0, tilde) : last;
   }
 
   /** Count of partitions per state, for logging. */

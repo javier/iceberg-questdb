@@ -60,7 +60,8 @@ import sys
 import duckdb
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from questdb_cold import current_files, fetch_cold_partitions, root_uri, summarize  # noqa: E402
+from questdb_cold import (current_files, fetch_cold_partitions, listed_files, root_uri,  # noqa: E402
+                          summarize, table_name_from_prefix)
 
 
 def parse_args():
@@ -69,10 +70,16 @@ def parse_args():
                    help="QWP connect string of a QuestDB instance that can read the table, "
                         "e.g. 'wss::addr=host:9000;token=...;'. Defaults to $QDB_CLIENT_CONF, "
                         "which keeps credentials off the command line")
-    p.add_argument("--table", required=True, help="QuestDB table name (also the DuckLake table name)")
-    p.add_argument("--bucket", required=True, help="S3 bucket of the QuestDB cold storage (bucket= of cold.storage.object.store)")
-    p.add_argument("--root", required=True,
-                   help="cold storage root inside the bucket (root= of cold.storage.object.store), e.g. cold; '' for none")
+    p.add_argument("--table", help="QuestDB table name (also the DuckLake table name); required with --root. "
+                                   "With --prefix it defaults to the last prefix segment, cut at '~'")
+    p.add_argument("--bucket", required=True, help="S3 bucket holding the Parquet")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--root",
+                     help="QuestDB source (Enterprise cold storage): the root= of cold.storage.object.store, "
+                          "e.g. cold; '' for none. Files come from table_cold_partitions() over QWP")
+    src.add_argument("--prefix",
+                     help="listing source (QuestDB open source, or Parquet you copied yourself): every "
+                          ".parquet under s3://BUCKET/PREFIX is the table")
     p.add_argument("--region", default=None, help="AWS region for S3 (else AWS_DEFAULT_REGION)")
     p.add_argument("--catalog", default="questdb_lake.ducklake",
                    help="DuckLake catalog file (metadata)")
@@ -89,9 +96,25 @@ def parse_args():
                         "so a wrong table name cannot empty the DuckLake table)")
     p.add_argument("--sample-rows", type=int, default=3)
     args = p.parse_args()
-    if not args.questdb:
-        p.error("--questdb is required (or set QDB_CLIENT_CONF)")
+    if args.root is not None:
+        if not args.table:
+            p.error("--table is required with --root")
+        if not args.questdb:
+            p.error("--questdb is required with --root (or set QDB_CLIENT_CONF)")
+    elif not args.table:
+        args.table = table_name_from_prefix(args.prefix)
     return args
+
+
+def refuse_field_ids(con, paths):
+    """Stop if a file to register embeds Parquet field IDs (DuckLake refuses them)."""
+    for p in paths:
+        n = con.execute("SELECT count(*) FROM parquet_schema(?) WHERE field_id IS NOT NULL;", [p]).fetchone()[0]
+        if n:
+            raise SystemExit(
+                f"{p} embeds Parquet field IDs, which DuckLake cannot register in place. QuestDB open source "
+                "writes them into its Parquet (FORMAT PARQUET tables, CONVERT PARTITION TO PARQUET, REST "
+                "exports). Copy the partitions with ../copy_without_field_ids.py instead.")
 
 
 def connect(args):
@@ -251,7 +274,9 @@ def sync(con, table, wanted, dry_run):
     print(f"DuckLake lake.{table}: {len(registered)} files registered, "
           f"{len(to_add)} to add, {len(to_remove)} to remove")
     for f in to_add:
-        print(f"  + {f}  (partition {wanted[f].timestamp:%Y-%m-%dT%H:%M}, {wanted[f].state})")
+        p = wanted[f]
+        where = f"partition {p.timestamp:%Y-%m-%dT%H:%M}, " if p.timestamp else ""
+        print(f"  + {f}  ({where}{p.state})")
     for f in to_remove:
         print(f"  - {f}")
     if dry_run:
@@ -297,18 +322,30 @@ def sync(con, table, wanted, dry_run):
 
 def main():
     args = parse_args()
-    partitions = fetch_cold_partitions(args.questdb, args.table)
-    print(f"QuestDB table {args.table}: {summarize(partitions)}")
-    wanted = current_files(partitions, root_uri(args.bucket, args.root))
-    if not wanted and not args.allow_empty:
-        raise SystemExit("QuestDB reports no registrable cold partitions for this table; refusing "
-                         "to sync (check --table, or pass --allow-empty to empty the DuckLake table).")
+    if args.root is not None:
+        partitions = fetch_cold_partitions(args.questdb, args.table)
+        print(f"QuestDB table {args.table}: {summarize(partitions)}")
+        wanted = current_files(partitions, root_uri(args.bucket, args.root))
+        if not wanted and not args.allow_empty:
+            raise SystemExit("QuestDB reports no registrable cold partitions for this table; refusing "
+                             "to sync (check --table, or pass --allow-empty to empty the DuckLake table).")
 
     if args.fresh and not args.dry_run:
         for f in (args.catalog, args.catalog + ".wal"):
             if os.path.exists(f):
                 os.remove(f)
     con = connect(args)
+
+    if args.prefix is not None:
+        prefix_uri = f"s3://{args.bucket}/{args.prefix.strip('/')}"
+        wanted = listed_files([r[0] for r in con.execute(
+            f"SELECT file FROM glob('{prefix_uri}/**/*.parquet') ORDER BY file;").fetchall()])
+        print(f"{prefix_uri}/: {len(wanted)} parquet files")
+        if not wanted and not args.allow_empty:
+            raise SystemExit("No parquet files under the prefix; refusing to sync (check --prefix, or pass "
+                             "--allow-empty to empty the DuckLake table).")
+        registered = registered_files(con, args.table) if table_exists(con, args.table) else set()
+        refuse_field_ids(con, sorted(set(wanted) - registered))
     print(f"\n===== {args.table} =====")
     if args.rebuild and not args.dry_run:
         rebuild(con, args.table, wanted)

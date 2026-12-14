@@ -67,7 +67,8 @@ Flags mirror the Python tool: `--table`, `--bucket`, `--root`, `--region`,
 local SQLite file; accepts a full `jdbc:` URI too), `--ts-col` (default
 `timestamp`), `--profile`, `--sample-rows`, `--dry-run`, `--allow-empty`,
 `--rebuild`, and the Java-only `--timestamp-mode` (`v2` default, or `v3`). The
-warehouse must be an `s3://` location.
+warehouse must be an `s3://` location. `--prefix PREFIX` replaces `--root` for
+Parquet you copied yourself; see the note in the [Python README](../python/README.md#usage).
 
 The Iceberg table is `<namespace>.<table>`.
 

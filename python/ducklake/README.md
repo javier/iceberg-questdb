@@ -79,7 +79,9 @@ Schema is derived from the Parquet itself: DuckDB infers `UUID`, `DOUBLE[][]`
 (the nested order book), `VARCHAR`, etc. Timestamps are declared `TIMESTAMPTZ`
 and ns columns are flagged in the output (see below). `--region` is optional (it
 falls back to `AWS_DEFAULT_REGION`, which the wrapper sets); `--catalog` defaults
-to `questdb_lake.ducklake` in the working directory.
+to `questdb_lake.ducklake` in the working directory. `--prefix PREFIX` replaces
+`--root` for Parquet you copied yourself; see the note in the
+[Python README](../README.md#usage).
 
 ### Keeping in sync
 

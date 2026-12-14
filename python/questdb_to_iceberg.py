@@ -63,7 +63,8 @@ from pyiceberg.catalog import load_catalog
 from pyiceberg.table import TableProperties, _parquet_files_to_data_files
 from pyiceberg.transforms import HourTransform
 
-from questdb_cold import current_files, fetch_cold_partitions, root_uri, summarize
+from questdb_cold import (current_files, fetch_cold_partitions, listed_files, root_uri, summarize,
+                          table_name_from_prefix)
 
 
 # ===========================================================================
@@ -100,6 +101,18 @@ def get_aws_credentials(profile, sso_profile=None):
 
     c = boto3.Session(profile_name=profile).get_credentials().get_frozen_credentials()
     return AwsCredentials(c.access_key, c.secret_key, c.token)
+
+
+def list_parquet(creds, region, bucket, prefix):
+    """Every .parquet object under s3://bucket/prefix (the --prefix source)."""
+    s3 = boto3.client("s3", region_name=region, aws_access_key_id=creds.access_key,
+                      aws_secret_access_key=creds.secret_key, aws_session_token=creds.token)
+    files = []
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix.strip("/") + "/"):
+        for obj in page.get("Contents", []):
+            if obj["Key"].endswith(".parquet"):
+                files.append(f"s3://{bucket}/{obj['Key']}")
+    return sorted(files)
 
 
 def pyarrow_s3(creds, region):
@@ -145,6 +158,31 @@ def build_catalog(args, creds):
     if "s3.access-key-id" not in props:
         props.update(catalog_s3_props(creds, args.region))
     return load_catalog(args.catalog_name, **props)
+
+
+def has_field_ids(schema):
+    """True if any (nested) column carries an embedded Parquet field ID."""
+    def walk(field):
+        if field.metadata and b"PARQUET:field_id" in field.metadata:
+            return True
+        t = field.type
+        if pa.types.is_list(t) or pa.types.is_large_list(t) or pa.types.is_fixed_size_list(t):
+            return walk(t.value_field)
+        if pa.types.is_struct(t):
+            return any(walk(f) for f in t)
+        return False
+    return any(walk(f) for f in schema)
+
+
+def refuse_field_ids(pa_s3, paths):
+    """Stop if a file to register embeds Parquet field IDs (Iceberg would refuse or misbind it)."""
+    for path in paths:
+        with pa_s3.open_input_file(path.replace("s3://", "")) as f:
+            if has_field_ids(pq.read_schema(f)):
+                raise SystemExit(
+                    f"{path} embeds Parquet field IDs, which Iceberg cannot register in place. QuestDB open "
+                    "source writes them into its Parquet (FORMAT PARQUET tables, CONVERT PARTITION TO "
+                    "PARQUET, REST exports). Copy the partitions with copy_without_field_ids.py instead.")
 
 
 def schema_has_ns_timestamp(schema):
@@ -220,21 +258,29 @@ def apply_sync(tbl, registered, to_add, to_remove, downcast_ns):
 
 def print_plan(wanted, to_add, to_remove):
     for path in to_add:
-        print(f"  + {path}  (partition {wanted[path].timestamp:%Y-%m-%dT%H:%M}, {wanted[path].state})")
+        p = wanted[path]
+        where = f"partition {p.timestamp:%Y-%m-%dT%H:%M}, " if p.timestamp else ""
+        print(f"  + {path}  ({where}{p.state})")
     for path in to_remove:
         print(f"  - {path}")
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--bucket", required=True, help="S3 bucket holding the Parquet")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--root",
+                     help="QuestDB source (Enterprise cold storage): the root= of cold.storage.object.store, "
+                          "e.g. cold; '' for none. Files come from table_cold_partitions() over QWP")
+    src.add_argument("--prefix",
+                     help="listing source (QuestDB open source, or Parquet you copied yourself): every "
+                          ".parquet under s3://BUCKET/PREFIX is the table, e.g. exports/trades")
     p.add_argument("--questdb", default=os.environ.get("QDB_CLIENT_CONF"),
-                   help="QWP connect string of a QuestDB instance that can read the table, "
+                   help="QuestDB source: QWP connect string of a QuestDB instance that can read the table, "
                         "e.g. 'wss::addr=host:9000;token=...;'. Defaults to $QDB_CLIENT_CONF, "
                         "which keeps credentials off the command line")
-    p.add_argument("--table", required=True, help="QuestDB table name")
-    p.add_argument("--bucket", required=True, help="S3 bucket of the QuestDB cold storage (bucket= of cold.storage.object.store)")
-    p.add_argument("--root", required=True,
-                   help="cold storage root inside the bucket (root= of cold.storage.object.store), e.g. cold; '' for none")
+    p.add_argument("--table", help="QuestDB table name; required with --root. With --prefix it only names "
+                                   "the Iceberg table (default: last prefix segment, cut at '~')")
     p.add_argument("--region", required=True, help="AWS region of the bucket")
     p.add_argument("--profile", default="default", help="AWS profile name (see get_aws_credentials)")
     p.add_argument("--sso-profile", default=None, help="AWS SSO profile for `aws sso login` (defaults to --profile)")
@@ -253,8 +299,13 @@ def parse_args():
     p.add_argument("--rebuild", action="store_true", help="drop the Iceberg table and register from scratch")
     p.add_argument("--sample-rows", type=int, default=5, help="rows to pull for the read-back check (0 to skip)")
     args = p.parse_args()
-    if not args.questdb:
-        p.error("--questdb is required (or set QDB_CLIENT_CONF)")
+    if args.root is not None:
+        if not args.table:
+            p.error("--table is required with --root")
+        if not args.questdb:
+            p.error("--questdb is required with --root (or set QDB_CLIENT_CONF)")
+    elif not args.table:
+        args.table = table_name_from_prefix(args.prefix)
     return args
 
 
@@ -266,14 +317,18 @@ def main():
     # questdb.fx_trades), so the two never collide regardless of source type.
     identifier = f"{args.namespace}.{args.table}_v2"
 
-    partitions = fetch_cold_partitions(args.questdb, args.table)
-    print(f"QuestDB table {args.table}: {summarize(partitions)}")
-    wanted = current_files(partitions, root_uri(args.bucket, args.root))
-    if not wanted and not args.allow_empty:
-        raise SystemExit("QuestDB reports no registrable cold partitions for this table; refusing "
-                         "to sync (check --table, or pass --allow-empty to empty the Iceberg table).")
-
     creds = get_aws_credentials(args.profile, args.sso_profile)
+    if args.root is not None:
+        partitions = fetch_cold_partitions(args.questdb, args.table)
+        print(f"QuestDB table {args.table}: {summarize(partitions)}")
+        wanted = current_files(partitions, root_uri(args.bucket, args.root))
+    else:
+        wanted = listed_files(list_parquet(creds, args.region, args.bucket, args.prefix))
+        print(f"s3://{args.bucket}/{args.prefix.strip('/')}/: {len(wanted)} parquet files")
+    if not wanted and not args.allow_empty:
+        raise SystemExit("No registrable files for this table; refusing to sync (check --table / --prefix, "
+                         "or pass --allow-empty to empty the Iceberg table).")
+
     catalog = build_catalog(args, creds)
     catalog.create_namespace_if_not_exists(args.namespace)
 
@@ -300,6 +355,8 @@ def main():
             print(f"set {GC_ENABLED}=false (protects QuestDB's files from snapshot expiry)")
         print("nothing to do; table is up to date")
     else:
+        if args.prefix is not None:
+            refuse_field_ids(pyarrow_s3(creds, args.region), to_add)
         # Read one new file's schema up front: needed to create the table, and to
         # detect nanosecond timestamps (which Iceberg cannot represent and must downcast).
         sample = (to_add or sorted(wanted))[0]

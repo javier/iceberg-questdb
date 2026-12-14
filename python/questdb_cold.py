@@ -13,12 +13,14 @@ The source of truth is `table_cold_partitions()`, queried here over QWP (the Que
 WebSocket protocol, `ws::`/`wss::` connect strings). It returns one row per
 partition with its current object, relative to the cold storage root.
 """
+import re
 from collections import namedtuple
 from datetime import datetime
 
-import questdb
-
 ColdPartition = namedtuple("ColdPartition", ["timestamp", "state", "seq_txn", "path"])
+
+# A QuestDB Enterprise 5.0+ cold storage base: `<table~id>/<partition ts>-<seqTxn>-<metadata version>/data.parquet`.
+ENTERPRISE_BASE_KEY = re.compile(r"[^/]+~\d+/\d+-\d+-\d+/data\.parquet$")
 
 # States whose object is durable and is the one QuestDB serves or will serve.
 # `active` is QuestDB Enterprise 5.0+; `live` and `sealed` are the 4.x names.
@@ -39,6 +41,8 @@ def sql_string_literal(value):
 
 def fetch_cold_partitions(conf, table):
     """Rows of table_cold_partitions(table), queried over QWP."""
+    import questdb  # only the QuestDB source needs the client (Python 3.10+)
+
     sql = ("SELECT timestamp, state, seq_txn, partition_path "
            f"FROM table_cold_partitions({sql_string_literal(table)})")
     try:
@@ -80,6 +84,30 @@ def current_files(partitions, base_uri):
         if p.state in REGISTERED_STATES:
             files[base_uri + p.path.lstrip("/")] = p
     return files
+
+
+def listed_files(uris):
+    """Map each listed Parquet URI to a placeholder partition, for the --prefix source.
+
+    The --prefix source is for Parquet you lay out yourself, typically QuestDB open
+    source partitions converted with `ALTER TABLE ... CONVERT PARTITION TO PARQUET`
+    and copied one folder per partition. Every Parquet under the prefix is the table.
+    It refuses QuestDB Enterprise 5.0+ cold storage keys: there a partition can have
+    several objects at once, and only table_cold_partitions() says which one is current.
+    """
+    enterprise = [u for u in uris if ENTERPRISE_BASE_KEY.search(u)]
+    if enterprise:
+        raise SystemExit(
+            f"{len(enterprise)} file(s) under the prefix use QuestDB Enterprise cold storage keys, e.g.\n"
+            f"  {enterprise[0]}\n"
+            "Listing cannot tell the current object of a partition from a replaced one. Use the QuestDB "
+            "source instead (--root and --questdb / QDB_CLIENT_CONF).")
+    return {u: ColdPartition(None, "listed", None, u) for u in uris}
+
+
+def table_name_from_prefix(prefix):
+    """Last path segment of a prefix, cut at '~<id>' (cold_storage/market_data~699 -> market_data)."""
+    return prefix.rstrip("/").rsplit("/", 1)[-1].split("~", 1)[0]
 
 
 def summarize(partitions):

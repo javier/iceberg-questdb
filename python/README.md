@@ -76,6 +76,13 @@ The Iceberg **table name is the QuestDB table name**. `--namespace` (default
 `questdb`) is prepended, and a **`_v2` suffix is always appended**, so `--table
 market_data` gives `questdb.market_data_v2`.
 
+**Parquet you copied yourself.** Instead of `--root`, `--prefix PREFIX` registers
+every `.parquet` under `s3://BUCKET/PREFIX` (the table name defaults to the last
+prefix segment) and syncs the same way. QuestDB open source embeds Parquet field
+IDs in its own Parquet, which Iceberg cannot register in place, so the tool refuses
+such files; `copy_without_field_ids.py` copies a table's closed partitions to a
+prefix without them.
+
 **Why the `_v2` suffix?** This Python tool always registers the
 microsecond / format-version-2 view (it downcasts nanosecond timestamps — see
 below). The suffix marks that explicitly and, crucially, keeps every Python table
