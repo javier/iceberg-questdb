@@ -8,5 +8,8 @@
 # AWS auth is handled OUTSIDE Python: `source duck_with_aws_credentials.sh` puts
 # temporary creds in the environment (SSO login + aws configure export-credentials),
 # which DuckDB reads via credential_chain. No boto3 here.
+#
+# Tested 2026-12 with duckdb 2.0.1 (sync, nanosecond timestamps) and 1.5.5.
 duckdb>=1.5
 pandas>=1.5     # duckdb .df() output in ducklake_register.py
+questdb[dataframe]>=6.0  # QWP client: table_cold_partitions() via ../questdb_cold.py

@@ -6,13 +6,21 @@
 > QuestDB guide: https://questdb.com/docs/tutorials/questdb-to-iceberg/
 
 Register QuestDB's S3 cold-storage Parquet as an Apache Iceberg table **without
-copying or rewriting any data**. PyIceberg's `add_files` writes only Iceberg
-metadata (manifests) that point at the Parquet files already in your bucket, and
-partitions the table by `hour(timestamp)`.
+copying or rewriting any data**, and keep it in sync as QuestDB changes it.
+PyIceberg writes only Iceberg metadata (manifests) that point at the Parquet files
+already in your bucket, and partitions the table by `hour(timestamp)`.
 
 The dataset is an FX order book: `timestamp`, `symbol`, `bids` and `asks` as
-`list<list<double>>`, plus `best_bid` / `best_ask`, Hive-partitioned to the hour
-(`year=/month=/day=/hour=`).
+`list<list<double>>`, plus `best_bid` / `best_ask`, partitioned by hour in QuestDB.
+
+> [!CAUTION]
+> **The registered Parquet is the only copy of QuestDB's cold data.** Iceberg
+> snapshot expiry, `DROP TABLE ... PURGE` and orphan file removal can delete it.
+> This tool sets `gc.enabled=false` on every table it manages, but the real
+> protection is read-only S3 credentials on the QuestDB bucket for everything
+> except QuestDB. Read
+> [Protecting QuestDB's files from deletion](../README.md#protecting-questdbs-files-from-deletion)
+> before running any maintenance on these tables.
 
 > [!NOTE]
 > **DuckLake too, not just Iceberg.** The same cold-storage Parquet also takes a
@@ -22,47 +30,51 @@ The dataset is an FX order book: `timestamp`, `symbol`, `bids` and `asks` as
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.10+ (the QuestDB client needs it)
 - `pip install -r requirements.txt`
+- QuestDB Enterprise with cold storage, reachable over QWP (the WebSocket protocol on
+  the HTTP port, 9000 by default), with a user or token that can see the table
 - AWS credentials that can read the data bucket and write the warehouse bucket
   (see **AWS authentication** below)
 
 ## Usage
 
-Nothing site-specific is hardcoded: `--bucket`, `--prefix`, `--region` and
-`--warehouse` are required, so the script works against any QuestDB cold-storage
-layout. Keep `--warehouse` (where Iceberg writes table metadata) in a bucket
-**separate from your data bucket** — the script never assumes one. Fill in your
-own values:
+Nothing site-specific is hardcoded: `--table`, `--bucket`, `--root`, `--region`
+and `--warehouse` are required. `--bucket` and `--root` are the `bucket=` and
+`root=` of QuestDB's `cold.storage.object.store` setting. Keep `--warehouse` (where
+Iceberg writes table metadata) in a bucket **separate from your data bucket** — the
+script never assumes one. Put the QuestDB connect string in `QDB_CLIENT_CONF` so the
+credentials stay off the command line. Fill in your own values:
 
 ```bash
-# first run: create the table and register every file
+export QDB_CLIENT_CONF='wss::addr=YOUR_QUESTDB_HOST:9000;token=YOUR_TOKEN;'
+
+# first run: create the table and register every cold partition
 python questdb_to_iceberg.py \
+  --table     YOUR_TABLE \
   --bucket    YOUR_DATA_BUCKET \
-  --prefix    cold_storage/YOUR_TABLE~VERSION \
+  --root      YOUR_COLD_STORAGE_ROOT \
   --region    YOUR_REGION \
   --warehouse s3://YOUR_ICEBERG_BUCKET/warehouse
 
-# re-run later to pick up new partitions (incremental, see below)
-python questdb_to_iceberg.py --bucket ... --prefix ... --region ... --warehouse ...
+# re-run on a schedule to keep the table in sync (see below)
+python questdb_to_iceberg.py --table ... --bucket ... --root ... --region ... --warehouse ...
+
+# print what a sync would add and remove, commit nothing
+python questdb_to_iceberg.py --table ... --bucket ... --root ... --region ... --warehouse ... --dry-run
 
 # drop and re-register from scratch (catalog only; S3 data untouched)
-python questdb_to_iceberg.py --bucket ... --prefix ... --region ... --warehouse ... --rebuild
-
-# override the namespace (default "questdb")
-python questdb_to_iceberg.py --bucket ... --prefix ... --region ... --warehouse ... --namespace analytics
+python questdb_to_iceberg.py --table ... --bucket ... --root ... --region ... --warehouse ... --rebuild
 ```
 
-Key flags (`--help` for all): `--bucket`, `--prefix`, `--region`, `--warehouse`
-(required), plus `--profile`, `--sso-profile`, `--namespace`, `--catalog-db`,
-`--ts-col`, `--rebuild`, `--sample-rows`.
+Key flags (`--help` for all): `--table`, `--bucket`, `--root`, `--region`,
+`--warehouse` (required), `--questdb` (defaults to `$QDB_CLIENT_CONF`), plus
+`--profile`, `--sso-profile`, `--namespace`, `--catalog-db`, `--ts-col`,
+`--dry-run`, `--allow-empty`, `--rebuild`, `--sample-rows`.
 
-The Iceberg **table name is inferred from the QuestDB prefix** — QuestDB
-cold-storage prefixes end in `table_name~version`, so
-`cold_storage/market_data~699` yields table `market_data`. `--namespace` (default
-`questdb`) is prepended, and a **`_v2` suffix is always appended**, giving
-`questdb.market_data_v2`. The table name itself is not configurable; it always
-tracks QuestDB's.
+The Iceberg **table name is the QuestDB table name**. `--namespace` (default
+`questdb`) is prepended, and a **`_v2` suffix is always appended**, so `--table
+market_data` gives `questdb.market_data_v2`.
 
 **Why the `_v2` suffix?** This Python tool always registers the
 microsecond / format-version-2 view (it downcasts nanosecond timestamps — see
@@ -85,27 +97,71 @@ gives it snapshot isolation, time travel, and fast planning with no S3 listing
 at query time, but the trade-off is that **new files never appear on their own** —
 something has to commit them.
 
-So when QuestDB writes a new hourly partition, you must run a registration step.
-You do **not** need `--rebuild` for that. By default this script is
-**incremental**:
+So when QuestDB writes a new partition, or changes one, you must run a sync. You
+do **not** need `--rebuild` for that. Each run is **incremental**:
 
-1. List every `data.parquet` under the prefix.
+1. Ask QuestDB for each cold partition's current object (`table_cold_partitions()`
+   over QWP, in `questdb_cold.py`).
 2. Diff against the files already registered in the table.
-3. `add_files` only the new ones, in a new snapshot (metadata-only, zero-copy).
+3. Add the new files and remove the ones QuestDB no longer serves, in **one
+   snapshot** (metadata-only, zero-copy).
 
-A run with nothing new is cheap (one S3 listing + a set diff) and prints
+A run with nothing to change is cheap (one query + a set diff) and prints
 `nothing to do; table is up to date`. To keep the table current hands-off,
-**schedule the incremental run** (cron / Lambda / Airflow) on roughly the cadence
-QuestDB writes partitions (hourly). `--rebuild` is only for a clean slate or a
-schema change; it drops the catalog entry and re-registers all files (the S3 data
-is never touched).
+**schedule the run** (cron / Lambda / Airflow). `--rebuild` is only for a clean
+slate or a schema change; it drops the catalog entry and re-registers all files
+(the S3 data is never touched).
 
 | | Athena + projection | Iceberg (this script) |
 |---|---|---|
-| New partition visibility | automatic at query time | after an `add_files` run |
+| New partition visibility | automatic at query time | after a sync run |
 | Per-query S3 listing | yes | no (manifest is authoritative) |
 | Snapshot isolation / time travel | no | yes |
-| Maintenance to stay current | none | schedule incremental run |
+| Maintenance to stay current | none | schedule the sync |
+
+## Why the files come from QuestDB, not from an S3 listing
+
+QuestDB Enterprise 5.0 changed how cold storage lays out its objects. Each uploaded
+version of a partition (a *base*) gets a key of its own,
+`<table~id>/<partition timestamp>-<seqTxn>-<metadata version>/data.parquet`, instead
+of a fixed Hive path. A partition moves to a new key when QuestDB re-uploads it or
+compacts its late rows, and the old key is garbage collected after
+`cold.storage.gc.partition.grace.period` (30 minutes by default). Partitions
+uploaded before 5.0 keep their `year=/month=/day=/hour=` keys, so one table can mix
+both layouts.
+
+Listing the bucket would then register the same partition twice while the old
+object waits for garbage collection, and could pick up uploads that are not durable
+yet. `table_cold_partitions()` returns exactly one current object per partition, in
+either layout, which is what the sync registers:
+
+| QuestDB state | Meaning | Sync |
+|---|---|---|
+| `active` (5.0), `live` / `sealed` (4.x) | durable, the object QuestDB serves | registered |
+| `pending` | upload not durable yet | skipped until a later run |
+| `deleting` | partition dropped or expired | removed |
+| any other | unknown to this tool | the run stops, nothing changes |
+
+A partition that moved has its old file removed and its new file added in the
+same snapshot, so readers never see it twice or not at all. Files are removed by
+name, never with a row filter, so PyIceberg never rewrites data.
+
+Two consequences to plan for:
+
+- **Sync more often than the garbage collection grace period.** Once QuestDB
+  deletes an object that Iceberg still references, queries over that partition
+  fail until the next sync swaps in the new object. A late sync still converges:
+  removing a reference does not need the object to exist.
+- **Late rows are invisible until compacted.** Rows that arrive after a partition
+  went cold stay on QuestDB's local disk until compaction writes them into a new
+  object (by default once they reach 128 MiB and 25% of the object). Until then
+  Iceberg misses them and, on a table with deduplication, still returns the rows
+  they replaced. Run `ALTER TABLE t COMPACT PARTITION ...` in QuestDB before the
+  sync when Iceberg must see them.
+
+As safety nets, the run refuses to empty a table when QuestDB reports no
+registrable partitions (a mistyped `--table`, for example) unless you pass
+`--allow-empty`, and a failed QuestDB query stops it before anything changes.
 
 ## AWS authentication
 
@@ -212,9 +268,9 @@ the Iceberg column becomes `timestamptz` (µs) while the underlying Parquet is l
 untouched (still zero-copy), and reads downcast on the fly. The only cost is
 sub-microsecond precision. The script detects this from the file schema, enables
 `PYICEBERG_DOWNCAST_NS_TIMESTAMP_TO_US_ON_WRITE` (so `create_table` downcasts),
-and — because `add_files` ignores that flag in its schema-compatibility check —
-forces the downcast there via the small `ns_downcast_compat()` context manager,
-scoped to the `add_files` call (original restored on exit). Microsecond tables
+and — because file registration ignores that flag in its schema-compatibility
+check — forces the downcast there via the small `ns_downcast_compat()` context
+manager, scoped to the registration (original restored on exit). Microsecond tables
 take this path as a no-op.
 
 ## UUID columns land as `fixed[16]` (for now)

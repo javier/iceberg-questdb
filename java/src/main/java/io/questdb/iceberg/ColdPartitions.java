@@ -1,0 +1,144 @@
+package io.questdb.iceberg;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+
+import io.questdb.client.Query;
+import io.questdb.client.QueryException;
+import io.questdb.client.QuestDB;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
+import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+
+/**
+ * Asks QuestDB which Parquet object currently holds each cold storage partition.
+ *
+ * <p>QuestDB Enterprise cold storage does not keep a stable path per partition. From QuestDB
+ * Enterprise 5.0 every uploaded version of a partition (a "base") lives under a key of its own,
+ * {@code <table~id>/<partition ts>-<seqTxn>-<metadata version>/data.parquet}, and a re-upload or a
+ * compaction of late rows moves the partition to a new key while the old one is garbage collected
+ * after a grace period. Partitions uploaded by earlier releases keep their Hive-style keys. Listing
+ * the bucket would therefore also return objects that are not durable yet or are about to be
+ * deleted.
+ *
+ * <p>The source of truth is {@code table_cold_partitions()}, queried here over QWP (the QuestDB
+ * WebSocket protocol, {@code ws::}/{@code wss::} connect strings). It returns one row per partition
+ * with its current object, relative to the cold storage root.
+ */
+final class ColdPartitions {
+
+  private ColdPartitions() {}
+
+  /** One row of table_cold_partitions(): partition start in microseconds, state, object key. */
+  record ColdPartition(long timestampMicros, String state, long seqTxn, String path) {}
+
+  /**
+   * States whose object is durable and is the one QuestDB serves or will serve. {@code active} is
+   * QuestDB Enterprise 5.0+; {@code live} and {@code sealed} are the 4.x names.
+   */
+  static final Set<String> REGISTERED_STATES = Set.of("active", "live", "sealed");
+
+  /**
+   * Not registered: {@code pending} is not durable yet, and {@code deleting} means the partition
+   * has no live object any more (dropped or expired), so its registration goes.
+   */
+  static final Set<String> SKIPPED_STATES = Set.of("pending", "deleting");
+
+  /**
+   * table_cold_partitions() only accepts a constant: a bind parameter is refused ("expected: STRING
+   * constant"), so the table name is inlined as a quoted literal.
+   */
+  static String sqlStringLiteral(String value) {
+    return "'" + value.replace("'", "''") + "'";
+  }
+
+  /** Rows of table_cold_partitions(table), queried over QWP. */
+  static List<ColdPartition> fetch(String conf, String table) throws InterruptedException {
+    String sql = "SELECT timestamp, state, seq_txn, partition_path FROM table_cold_partitions("
+        + sqlStringLiteral(table) + ")";
+    List<ColdPartition> rows = new ArrayList<>();
+    String[] error = new String[1];
+    try (QuestDB db = QuestDB.connect(conf); Query q = db.borrowQuery()) {
+      q.sql(sql).handler(new QwpColumnBatchHandler() {
+        @Override
+        public void onBatch(QwpColumnBatch batch) {
+          byte tsType = batch.getColumnWireType(0);
+          for (int row = 0; row < batch.getRowCount(); row++) {
+            long ts = batch.getLongValue(0, row);
+            if (tsType == QwpConstants.TYPE_TIMESTAMP_NANOS) {
+              ts = Math.floorDiv(ts, 1000L);
+            } else if (tsType != QwpConstants.TYPE_TIMESTAMP) {
+              throw new IllegalStateException("unexpected wire type for timestamp: " + tsType);
+            }
+            rows.add(new ColdPartition(
+                ts,
+                batch.getString(1, row).toString(),
+                batch.isNull(2, row) ? -1L : batch.getLongValue(2, row),
+                batch.getString(3, row).toString()));
+          }
+        }
+
+        @Override
+        public void onEnd(long totalRows) {}
+
+        @Override
+        public void onError(byte status, String message) {
+          error[0] = message;
+        }
+      }).submit().await();
+    } catch (QueryException e) {
+      throw new IllegalStateException("QuestDB query failed for table '" + table + "': "
+          + (error[0] != null ? error[0] : e.getMessage()), e);
+    }
+    return rows;
+  }
+
+  /** URI of the cold storage root, with a trailing slash; root is the root= of cold.storage.object.store. */
+  static String rootUri(String bucket, String root) {
+    String r = root.replaceAll("^/+|/+$", "");
+    return r.isEmpty() ? "s3://" + bucket + "/" : "s3://" + bucket + "/" + r + "/";
+  }
+
+  /**
+   * Maps each registrable object URI to its partition, failing on any unknown state. An unknown
+   * state stops the sync instead of guessing, since guessing wrong would register a file QuestDB
+   * may delete, or drop one it still serves.
+   */
+  static Map<String, ColdPartition> currentFiles(List<ColdPartition> partitions, String baseUri) {
+    Set<String> unknown = new TreeSet<>();
+    for (ColdPartition p : partitions) {
+      if (!REGISTERED_STATES.contains(p.state()) && !SKIPPED_STATES.contains(p.state())) {
+        unknown.add(p.state());
+      }
+    }
+    if (!unknown.isEmpty()) {
+      throw new IllegalStateException("table_cold_partitions() returned unrecognised state(s) " + unknown
+          + "; refusing to sync. Upgrade this tool for your QuestDB release.");
+    }
+    Map<String, ColdPartition> files = new LinkedHashMap<>();
+    for (ColdPartition p : partitions) {
+      if (REGISTERED_STATES.contains(p.state())) {
+        files.put(baseUri + p.path().replaceAll("^/+", ""), p);
+      }
+    }
+    return files;
+  }
+
+  /** Count of partitions per state, for logging. */
+  static String summarize(List<ColdPartition> partitions) {
+    Map<String, Integer> counts = new java.util.TreeMap<>();
+    for (ColdPartition p : partitions) {
+      counts.merge(p.state(), 1, Integer::sum);
+    }
+    if (counts.isEmpty()) {
+      return "no cold partitions";
+    }
+    List<String> parts = new ArrayList<>();
+    counts.forEach((s, n) -> parts.add(n + " " + s));
+    return String.join(", ", parts);
+  }
+}

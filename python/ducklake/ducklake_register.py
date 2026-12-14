@@ -1,67 +1,97 @@
-"""Register QuestDB cold-storage Parquet into a DuckLake catalog, zero-copy.
+"""Register QuestDB cold-storage Parquet into a DuckLake catalog, zero-copy, and keep it in sync.
 
 Nothing is copied: ducklake_add_data_files only records references to the
 existing Parquet in cold storage; the DuckLake data-path is never written to.
 This is the DuckLake counterpart of ../questdb_to_iceberg.py -- the SAME
 untouched Parquet, with a DuckLake metadata layer instead of an Iceberg one.
-Flags mirror the Iceberg tools; nothing site-specific is hardcoded. --bucket and
---prefix are required, and the table name is inferred from the prefix
-(cold_storage/market_data~699 -> market_data), exactly like questdb_to_iceberg.py.
+Flags mirror the Iceberg tool; nothing site-specific is hardcoded.
+
+Which files to register comes from QuestDB, not from listing the bucket (see
+../questdb_cold.py). QuestDB Enterprise cold storage gives every uploaded version
+of a partition a key of its own, moves a partition to a new key when it is
+re-uploaded or its late rows are compacted, and garbage collects the old key after
+`cold.storage.gc.partition.grace.period` (30 minutes by default). Partitions
+uploaded before QuestDB Enterprise 5.0 keep their Hive-style keys. Each run asks
+`table_cold_partitions()` over QWP for every partition's current object and makes
+the DuckLake table match it, in one DuckLake transaction:
+
+- a file DuckLake references but QuestDB no longer serves is ended with
+  `DELETE ... WHERE filename = '<path>'`. A delete that covers a whole file ends that
+  file in the catalog (end_snapshot) instead of writing a delete file,
+- a file QuestDB serves and DuckLake lacks is added with ducklake_add_data_files.
+
+Data inlining is switched off for the catalog (data_inlining_row_limit = 0): with it
+on, DuckLake records a small whole-file delete as inlined row deletes and keeps
+the file referenced, so scans fail once QuestDB deletes the object.
+
+Sync more often than QuestDB's garbage collection grace period. DuckDB 2.0 opens a
+file to delete from it, so once QuestDB has deleted a replaced object the sync
+cannot end it: the run stops without changing anything and points at --rebuild.
+(DuckDB 1.5 resolved such a delete from metadata alone.)
+
+A normal sync never drops the table. A dropped table leaves every file it
+referenced scheduled for deletion, and ducklake_expire_snapshots followed by
+ducklake_cleanup_old_files then deletes them, including files a recreated table
+still references: QuestDB's live data. --rebuild does drop and recreate, as the
+recovery path above, so never run those two maintenance calls on this catalog.
 
 Schema is derived from the Parquet itself. Column names/types come from DuckDB's
-own inference (UUID, DOUBLE[][], VARCHAR, ...). Timestamps are declared
-TIMESTAMPTZ (microsecond): that is the only type add_data_files can map QuestDB's
-columns onto, because QuestDB writes them isAdjustedToUTC=1 and DuckDB has no
-nanosecond-with-timezone type. Columns that are genuinely nanosecond in the
-Parquet are flagged in the output -- DuckLake surfaces them at microseconds,
-while Iceberg v3 keeps native nanoseconds. The Parquet on S3 is untouched either
-way, so the ns detail is never lost from storage, only from DuckDB's view.
-
-Runs are incremental: it lists the Parquet under the prefix now and registers only
-files not already in the catalog (add_data_files is not idempotent, so re-adding
-would double-count). --prune also reconciles drops: if registered files have
-vanished from S3 (QuestDB dropped those cold-storage partitions), it re-registers
-the surviving set so stale references don't dangle. Unlike Iceberg's DeleteFiles,
-DuckLake has no per-file deregister, so prune re-registers the survivors rather
-than surgically removing; it is cheap when nothing was dropped (pure incremental
-add) and only pays a re-register when a drop is detected.
+own inference (UUID, DOUBLE[][], VARCHAR, ...). QuestDB writes timestamps
+isAdjustedToUTC=1, so they are declared with time zone. DuckDB 2.0 infers
+TIMESTAMPTZ_NS for nanosecond columns and keeps the nanoseconds; DuckDB 1.5 had no
+nanosecond-with-timezone type and surfaced them as microsecond TIMESTAMPTZ.
+Nanosecond columns are flagged in the output with which of the two applies. The
+Parquet on S3 is untouched either way, so the ns detail is never lost from storage.
 
 AWS auth: this script expects AWS credentials to already be in the environment,
 and picks them up via DuckDB's credential_chain. Populate the environment first,
 e.g. with the wrapper described in README.md:
 
     source duck_with_aws_credentials.sh
-    python ducklake_register.py --bucket YOUR_BUCKET --prefix cold_storage/YOUR_TABLE~VER
-    python ducklake_register.py --bucket ... --prefix ... --prune   # also deregister vanished files
-    python ducklake_register.py --bucket ... --prefix ... --fresh   # recreate the catalog file
+    export QDB_CLIENT_CONF='wss::addr=HOST:9000;token=...;'
+    python ducklake_register.py --table YOUR_TABLE --bucket YOUR_BUCKET --root YOUR_ROOT
+    python ducklake_register.py ... --dry-run   # print the plan, commit nothing
+    python ducklake_register.py ... --fresh     # recreate the catalog file
 """
 import argparse
 import os
+import sys
 
 import duckdb
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from questdb_cold import current_files, fetch_cold_partitions, root_uri, summarize  # noqa: E402
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--bucket", required=True, help="S3 bucket holding the cold storage")
-    p.add_argument("--prefix", required=True,
-                   help="prefix to the table dir, e.g. cold_storage/market_data~699")
+    p.add_argument("--questdb", default=os.environ.get("QDB_CLIENT_CONF"),
+                   help="QWP connect string of a QuestDB instance that can read the table, "
+                        "e.g. 'wss::addr=host:9000;token=...;'. Defaults to $QDB_CLIENT_CONF, "
+                        "which keeps credentials off the command line")
+    p.add_argument("--table", required=True, help="QuestDB table name (also the DuckLake table name)")
+    p.add_argument("--bucket", required=True, help="S3 bucket of the QuestDB cold storage (bucket= of cold.storage.object.store)")
+    p.add_argument("--root", required=True,
+                   help="cold storage root inside the bucket (root= of cold.storage.object.store), e.g. cold; '' for none")
     p.add_argument("--region", default=None, help="AWS region for S3 (else AWS_DEFAULT_REGION)")
     p.add_argument("--catalog", default="questdb_lake.ducklake",
                    help="DuckLake catalog file (metadata)")
     p.add_argument("--data-path", default="ducklake_data",
                    help="DuckLake data path (unused for zero-copy registration)")
     p.add_argument("--fresh", action="store_true", help="delete and recreate the catalog file")
-    p.add_argument("--prune", action="store_true",
-                   help="deregister files no longer in S3 (re-registers the surviving set)")
+    p.add_argument("--rebuild", action="store_true",
+                   help="drop the DuckLake table and register QuestDB's current files again. Recovery for a "
+                        "sync that ran after QuestDB deleted replaced files. Afterwards never run "
+                        "ducklake_expire_snapshots + ducklake_cleanup_old_files on this catalog")
+    p.add_argument("--dry-run", action="store_true", help="print what would be added and removed, commit nothing")
+    p.add_argument("--allow-empty", action="store_true",
+                   help="sync even when QuestDB reports no registrable files (otherwise refused, "
+                        "so a wrong table name cannot empty the DuckLake table)")
     p.add_argument("--sample-rows", type=int, default=3)
-    return p.parse_args()
-
-
-def table_name_from_prefix(prefix):
-    """Table name from a QuestDB prefix: last path segment, cut at '~<id>'."""
-    last = prefix.rstrip("/").rsplit("/", 1)[-1]
-    return last.split("~", 1)[0]
+    args = p.parse_args()
+    if not args.questdb:
+        p.error("--questdb is required (or set QDB_CLIENT_CONF)")
+    return args
 
 
 def connect(args):
@@ -82,16 +112,23 @@ def connect(args):
 
 
 def protect_source_files(con):
-    """Disable DuckLake compaction catalog-wide so it never rewrites QuestDB's Parquet.
+    """Catalog options that keep DuckLake from rewriting, or keeping stale references to, QuestDB's Parquet.
 
-    Registering a file transfers its ownership to DuckLake, and compaction
-    (merge_adjacent_files / rewrite_data_files, also fired by CHECKPOINT) would rewrite
-    these files and delete the originals -- data QuestDB is still serving. auto_compact=false
-    disables every rewrite path (merge_adjacent_files, rewrite_data_files, flush_inlined_data,
-    delete_orphaned_files) for all tables here. Set on every run so it survives --fresh (new
-    catalog) and the DROP/recreate in the prune path. It does not gate expire_snapshots +
-    cleanup_old_files, but this script never expires snapshots, so no referenced file can be
-    deleted through it.
+    auto_compact=false: registering a file transfers its ownership to DuckLake, and
+    compaction (merge_adjacent_files / rewrite_data_files, also fired by CHECKPOINT)
+    would rewrite these files and delete the originals -- data QuestDB is still
+    serving. It disables every rewrite path for all tables here.
+
+    data_inlining_row_limit=0: the sync removes a replaced file with a DELETE that
+    covers it whole. With inlining on, a small delete is stored as inlined row
+    deletes and the file stays referenced, so scans fail once QuestDB deletes it.
+    With inlining off, the file itself is ended.
+
+    Set on every run so they survive --fresh (new catalog). Neither gates
+    ducklake_expire_snapshots + ducklake_cleanup_old_files: those delete the files
+    this sync removed (QuestDB-owned objects that QuestDB deletes itself after its
+    grace period, or keeps pinned for a backup), so do not run them on this catalog.
+    This script never does.
 
     The auto_compact option is only available in newer DuckLake builds. On an older extension
     it is unsupported; we warn rather than fail, because the real, version-independent guarantee
@@ -107,10 +144,11 @@ def protect_source_files(con):
               "         Do NOT run DuckLake maintenance or CHECKPOINT against this catalog, and\n"
               "         protect the source Parquet with read-only S3 creds on the cold-storage\n"
               "         bucket (GetObject/ListBucket, deny PutObject/DeleteObject).")
+    con.execute("CALL lake.set_option('data_inlining_row_limit', 0);")
 
 
-def derive_columns(con, root):
-    """Return (one_file, [(name, duckdb_type), ...], ns_cols).
+def derive_columns(con, one):
+    """Return ([(name, duckdb_type), ...], ns_cols) for the Parquet file `one`.
 
     Types come from DuckDB's own inference (UUID, DOUBLE[][], VARCHAR, ...). The
     timestamp columns come back as microsecond TIMESTAMP WITH TIME ZONE: DuckDB
@@ -119,8 +157,6 @@ def derive_columns(con, root):
     which of those are really nanosecond in the Parquet, so we can warn that the
     DuckLake view drops sub-microsecond detail (Iceberg v3 keeps it).
     """
-    one = con.execute(f"SELECT file FROM glob('{root}/**/*.parquet') LIMIT 1;").fetchone()[0]
-
     ns_cols = {
         name
         for name, _type, logical in con.execute("SELECT name, type, logical_type FROM parquet_schema(?);", [one]).fetchall()
@@ -129,10 +165,10 @@ def derive_columns(con, root):
     cols = [
         (name, dtype)
         for name, dtype, *_ in con.execute(
-            f"DESCRIBE SELECT * FROM read_parquet('{one}', hive_partitioning=false);"
+            "DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning=false);", [one]
         ).fetchall()
     ]
-    return one, cols, ns_cols
+    return cols, ns_cols
 
 
 def table_exists(con, table):
@@ -147,69 +183,145 @@ def registered_files(con, table):
         "SELECT data_file FROM ducklake_list_files('lake', ?);", [table]).fetchall()}
 
 
-def s3_files(con, root):
-    return [r[0] for r in con.execute(
-        f"SELECT file FROM glob('{root}/**/*.parquet') ORDER BY file;").fetchall()]
-
-
-def create_and_add_all(con, table, root):
-    """Declare the table from the Parquet schema and register every current file."""
-    _one, cols, ns_cols = derive_columns(con, root)
+def create_table(con, table, one):
+    """Declare the table from one Parquet file's schema."""
+    cols, ns_cols = derive_columns(con, one)
     ddl_cols = ", ".join(f'"{n}" {t}' for n, t in cols)
     print("schema declared up front:")
     for n, t in cols:
-        flag = "   << ns in Parquet -> stored as us here (Iceberg v3 keeps ns)" if n in ns_cols else ""
+        flag = ""
+        if n in ns_cols:
+            # DuckDB 2.0 infers TIMESTAMPTZ_NS and keeps the nanoseconds; DuckDB 1.5 had
+            # no nanosecond-with-timezone type and inferred microsecond TIMESTAMPTZ.
+            flag = ("   << ns in Parquet, kept as ns" if "_NS" in t.upper()
+                    else "   << ns in Parquet -> stored as us here (Iceberg v3 keeps ns)")
         print(f"    {n}: {t}{flag}")
-    con.execute(f'DROP TABLE IF EXISTS lake."{table}";')
     con.execute(f'CREATE TABLE lake."{table}" ({ddl_cols});')
-    con.execute("CALL ducklake_add_data_files('lake', ?, ?);", [table, f"{root}/**/*.parquet"])
 
 
-def register(con, table, root, sample_rows, prune):
-    print(f"\n===== {table} =====")
-    current = s3_files(con, root)
-    current_set = set(current)
+def missing_files(con, paths):
+    """The paths that no longer exist in object storage.
 
-    if not table_exists(con, table):
-        create_and_add_all(con, table, root)
-        print(f"registered {len(current)} files zero-copy (new table)")
-    else:
-        registered = registered_files(con, table)
-        to_add = [f for f in current if f not in registered]
-        to_remove = [f for f in registered if f not in current_set]
-        if prune and to_remove:
-            # DuckLake has no per-file deregister (unlike Iceberg's DeleteFiles), so drop
-            # the stale references by re-registering the surviving S3 set.
-            create_and_add_all(con, table, root)
-            print(f"prune: re-registered {len(current)} files "
-                  f"(+{len(to_add)} new, -{len(to_remove)} no longer in S3)")
-        else:
-            for f in to_add:
-                con.execute("CALL ducklake_add_data_files('lake', ?, ?);", [table, f])
-            msg = f"added {len(to_add)} new files (incremental)"
-            if to_remove:
-                msg += (f"; {len(to_remove)} registered files no longer in S3 "
-                        "-- run with --prune to deregister")
-            print(msg)
+    glob() is no existence test here: on an exact S3 key it returns the key whether or
+    not the object exists. Reading the footer is, and only a not-found answer counts,
+    so a permission or network error is raised instead of being reported as missing.
+    """
+    gone = []
+    for p in paths:
+        try:
+            con.execute("SELECT num_rows FROM parquet_file_metadata(?);", [p]).fetchone()
+        except duckdb.IOException as e:
+            msg = str(e)
+            if "404" in msg or "NoSuchKey" in msg or "No such file" in msg:
+                gone.append(p)
+            else:
+                raise
+    return gone
 
-    count = con.execute(f'SELECT count(*) FROM lake."{table}";').fetchone()[0]
-    print(f"total rows: {count:,}")
-    if sample_rows > 0:
-        print(f"sample {sample_rows} rows through DuckLake:")
-        df = con.execute(f'SELECT * FROM lake."{table}" LIMIT {sample_rows};').df()
-        print(df.to_string(index=False))
+
+def rebuild(con, table, wanted):
+    """Drop the table and register the current files again, in one transaction.
+
+    The recovery path for a catalog whose removed files QuestDB already deleted: DuckDB
+    2.x cannot end a registered file that no longer exists. The dropped table's files
+    are scheduled for deletion once snapshots expire, so never run
+    ducklake_expire_snapshots + ducklake_cleanup_old_files on this catalog afterwards:
+    it would delete QuestDB's live Parquet that the rebuilt table references.
+    """
+    files = sorted(wanted)
+    con.execute("BEGIN TRANSACTION;")
+    try:
+        con.execute(f'DROP TABLE IF EXISTS lake."{table}";')
+        create_table(con, table, files[0])
+        for f in files:
+            con.execute("CALL ducklake_add_data_files('lake', ?, ?);", [table, f])
+        con.execute("COMMIT;")
+    except Exception:
+        con.execute("ROLLBACK;")
+        raise
+    print(f"--rebuild: re-registered {len(files)} files")
+
+
+def sync(con, table, wanted, dry_run):
+    """Make the DuckLake table reference exactly the files in `wanted`, in one transaction."""
+    exists = table_exists(con, table)
+    registered = registered_files(con, table) if exists else set()
+    to_add = sorted(set(wanted) - registered)
+    to_remove = sorted(registered - set(wanted))
+    print(f"DuckLake lake.{table}: {len(registered)} files registered, "
+          f"{len(to_add)} to add, {len(to_remove)} to remove")
+    for f in to_add:
+        print(f"  + {f}  (partition {wanted[f].timestamp:%Y-%m-%dT%H:%M}, {wanted[f].state})")
+    for f in to_remove:
+        print(f"  - {f}")
+    if dry_run:
+        print("--dry-run: nothing committed")
+        return
+    if not to_add and not to_remove:
+        print("nothing to do; table is up to date")
+        return
+
+    gone = missing_files(con, to_remove)
+    if gone:
+        print(f"{len(gone)} file(s) to remove no longer exist in object storage "
+              "(QuestDB garbage collected them before this sync ran):")
+        for f in gone:
+            print(f"  ! {f}")
+
+    con.execute("BEGIN TRANSACTION;")
+    try:
+        if not exists:
+            create_table(con, table, to_add[0])
+        for f in to_remove:
+            # A delete covering a whole file ends that file. DuckDB 1.5 resolves it from
+            # metadata alone; DuckDB 2.0 opens the object, so it fails once QuestDB has
+            # deleted it (handled below).
+            con.execute(f'DELETE FROM lake."{table}" WHERE filename = ?;', [f])
+        for f in to_add:
+            con.execute("CALL ducklake_add_data_files('lake', ?, ?);", [table, f])
+        con.execute("COMMIT;")
+    except duckdb.IOException as e:
+        con.execute("ROLLBACK;")
+        if not gone:
+            raise
+        raise SystemExit(
+            f"DuckDB {duckdb.__version__} could not end a registered file that no longer exists ({e}), "
+            "so this table cannot be synced in place; nothing was changed. Re-run with --rebuild to drop "
+            "and re-register it, and sync more often than QuestDB's "
+            "cold.storage.gc.partition.grace.period from now on.") from e
+    except Exception:
+        con.execute("ROLLBACK;")
+        raise
+    print(f"committed: added {len(to_add)}, removed {len(to_remove)}")
 
 
 def main():
     args = parse_args()
-    if args.fresh:
+    partitions = fetch_cold_partitions(args.questdb, args.table)
+    print(f"QuestDB table {args.table}: {summarize(partitions)}")
+    wanted = current_files(partitions, root_uri(args.bucket, args.root))
+    if not wanted and not args.allow_empty:
+        raise SystemExit("QuestDB reports no registrable cold partitions for this table; refusing "
+                         "to sync (check --table, or pass --allow-empty to empty the DuckLake table).")
+
+    if args.fresh and not args.dry_run:
         for f in (args.catalog, args.catalog + ".wal"):
             if os.path.exists(f):
                 os.remove(f)
     con = connect(args)
-    root = f"s3://{args.bucket.strip('/')}/{args.prefix.strip('/')}"
-    table = table_name_from_prefix(args.prefix)
-    register(con, table, root, args.sample_rows, args.prune)
+    print(f"\n===== {args.table} =====")
+    if args.rebuild and not args.dry_run:
+        rebuild(con, args.table, wanted)
+    else:
+        sync(con, args.table, wanted, args.dry_run)
+
+    if table_exists(con, args.table):
+        count = con.execute(f'SELECT count(*) FROM lake."{args.table}";').fetchone()[0]
+        print(f"total rows: {count:,}")
+        if args.sample_rows > 0:
+            print(f"sample {args.sample_rows} rows through DuckLake:")
+            df = con.execute(f'SELECT * FROM lake."{args.table}" LIMIT {args.sample_rows};').df()
+            print(df.to_string(index=False))
     print("\ntables now in the DuckLake catalog:")
     for r in con.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake' ORDER BY 1;").fetchall():
         print("  lake." + r[0])
