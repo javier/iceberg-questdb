@@ -95,6 +95,11 @@ sets `data_inlining_row_limit = 0` on the catalog because with inlining on, Duck
 records such a delete as inlined row deletes and keeps the file referenced, so
 scans fail once QuestDB deletes the object. A normal sync never drops the table.
 
+Like the Iceberg tools, it registers `active` partitions (QuestDB Enterprise 5.0+)
+and `sealed` ones (4.x), and skips a 4.x `live` partition until it seals, because
+4.x re-uploads it to the same key; see
+[Supported QuestDB versions](../../README.md#supported-questdb-versions).
+
 **Sync more often than QuestDB's `cold.storage.gc.partition.grace.period`** (30
 minutes by default). DuckDB 2.0 opens a file to delete from it, so once QuestDB has
 deleted a replaced object the sync can no longer end it: the run stops, changes

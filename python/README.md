@@ -32,8 +32,10 @@ The dataset is an FX order book: `timestamp`, `symbol`, `bids` and `asks` as
 
 - Python 3.10+ (the QuestDB client needs it)
 - `pip install -r requirements.txt`
-- QuestDB Enterprise with cold storage, reachable over QWP (the WebSocket protocol on
-  the HTTP port, 9000 by default), with a user or token that can see the table
+- QuestDB Enterprise with cold storage, 4.x or 5.0+ (see
+  [Supported QuestDB versions](../README.md#supported-questdb-versions)), reachable
+  over QWP (the WebSocket protocol on the HTTP port, 9000 by default), with a user or
+  token that can see the table
 - AWS credentials that can read the data bucket and write the warehouse bucket
   (see **AWS authentication** below)
 
@@ -144,8 +146,9 @@ either layout, which is what the sync registers:
 
 | QuestDB state | Meaning | Sync |
 |---|---|---|
-| `active` (5.0), `live` / `sealed` (4.x) | durable, the object QuestDB serves | registered |
+| `active` (5.0), `sealed` (4.x) | durable, the object QuestDB serves | registered |
 | `pending` | upload not durable yet | skipped until a later run |
+| `live` (4.x only) | uploaded but not sealed; 4.x re-uploads it to the same key, which a sync cannot detect | skipped until sealed |
 | `deleting` | partition dropped or expired | removed |
 | any other | unknown to this tool | the run stops, nothing changes |
 

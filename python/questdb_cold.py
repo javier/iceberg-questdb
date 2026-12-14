@@ -23,11 +23,14 @@ ColdPartition = namedtuple("ColdPartition", ["timestamp", "state", "seq_txn", "p
 ENTERPRISE_BASE_KEY = re.compile(r"[^/]+~\d+/\d+-\d+-\d+/data\.parquet$")
 
 # States whose object is durable and is the one QuestDB serves or will serve.
-# `active` is QuestDB Enterprise 5.0+; `live` and `sealed` are the 4.x names.
-REGISTERED_STATES = frozenset({"active", "live", "sealed"})
+# `active` is QuestDB Enterprise 5.0+; `sealed` is the 4.x name for a partition
+# that can no longer change.
+REGISTERED_STATES = frozenset({"active", "sealed"})
 # Not registered: `pending` is not durable yet, and `deleting` means the partition
 # has no live object any more (dropped or expired), so its registration goes.
-SKIPPED_STATES = frozenset({"pending", "deleting"})
+# `live` (4.x only) is uploaded but not sealed: 4.x re-uploads such a partition to
+# the same key, which a sync cannot detect, so it is registered once sealed.
+SKIPPED_STATES = frozenset({"pending", "deleting", "live"})
 
 
 def sql_string_literal(value):

@@ -41,15 +41,17 @@ final class ColdPartitions {
 
   /**
    * States whose object is durable and is the one QuestDB serves or will serve. {@code active} is
-   * QuestDB Enterprise 5.0+; {@code live} and {@code sealed} are the 4.x names.
+   * QuestDB Enterprise 5.0+; {@code sealed} is the 4.x name for a partition that can no longer change.
    */
-  static final Set<String> REGISTERED_STATES = Set.of("active", "live", "sealed");
+  static final Set<String> REGISTERED_STATES = Set.of("active", "sealed");
 
   /**
    * Not registered: {@code pending} is not durable yet, and {@code deleting} means the partition
-   * has no live object any more (dropped or expired), so its registration goes.
+   * has no live object any more (dropped or expired), so its registration goes. {@code live} (4.x
+   * only) is uploaded but not sealed: 4.x re-uploads such a partition to the same key, which a sync
+   * cannot detect, so it is registered once sealed.
    */
-  static final Set<String> SKIPPED_STATES = Set.of("pending", "deleting");
+  static final Set<String> SKIPPED_STATES = Set.of("pending", "deleting", "live");
 
   /**
    * table_cold_partitions() only accepts a constant: a bind parameter is refused ("expected: STRING

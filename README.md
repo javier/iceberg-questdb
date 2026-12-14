@@ -78,6 +78,20 @@ How to protect them, strongest first:
    QuestDB cold storage documentation recommends. They make a mistaken delete
    recoverable; they do not prevent it.
 
+## Supported QuestDB versions
+
+The tools read each table's current objects from `table_cold_partitions()` over QWP,
+so they need QuestDB Enterprise with cold storage. Tested end to end against 4.2.1
+and against a 4.2.1 database upgraded to 5.0 with late rows enabled:
+
+| QuestDB Enterprise | Object keys | What the tools register |
+|---|---|---|
+| 5.0 and later | one key per partition version, `<table~id>/<partition ts>-<seqTxn>-<metadata version>/data.parquet`; partitions uploaded earlier keep their Hive-style keys | every `active` partition, in either layout; a partition that moves to a new key is swapped in one commit |
+| 4.x | Hive-style, `<table~id>/year=.../data.parquet`, one fixed key per partition | only `sealed` partitions. A `live` one (uploaded, not yet past `DROP LOCAL`) is skipped until it seals, because 4.x re-uploads it to the same key and a sync could not tell that its content changed |
+
+The state names differ between the two (`active` in 5.0, `live`/`sealed` in 4.x),
+and both are handled. An unrecognised state stops the run without changing anything.
+
 ## Choosing a version
 
 There are two implementations, Python and Java. They do the same zero-copy

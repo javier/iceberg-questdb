@@ -35,8 +35,10 @@ the two types PyIceberg cannot keep today (it downcasts ns→µs and falls back 
 
 - JDK 21+ (built/tested on JDK 25)
 - Maven 3.9+
-- QuestDB Enterprise with cold storage, reachable over QWP (the WebSocket protocol on
-  the HTTP port, 9000 by default), with a user or token that can see the table
+- QuestDB Enterprise with cold storage, 4.x or 5.0+ (see
+  [Supported QuestDB versions](../README.md#supported-questdb-versions)), reachable
+  over QWP (the WebSocket protocol on the HTTP port, 9000 by default), with a user or
+  token that can see the table
 - AWS credentials that can read the data bucket and write the warehouse bucket
 
 ## Build
@@ -84,6 +86,22 @@ data. `--dry-run` prints the plan without committing.
 Run it more often than QuestDB's `cold.storage.gc.partition.grace.period` (30
 minutes by default): once QuestDB deletes an object that Iceberg still references,
 queries over that partition fail until the next sync swaps in the new object.
+
+What gets registered, by QuestDB state (see
+[Supported QuestDB versions](../README.md#supported-questdb-versions)):
+
+| `table_cold_partitions()` state | Sync |
+|---|---|
+| `active` (5.0+) | registered |
+| `sealed` (4.x) | registered |
+| `live` (4.x) | skipped until sealed: 4.x re-uploads it to the same key, which a sync cannot detect |
+| `pending` | skipped until durable |
+| `deleting` | removed |
+| any other | the run stops, nothing changes |
+
+Partitions uploaded before 5.0 keep their Hive-style keys on a 5.0 server and are
+registered like any other; once QuestDB rewrites one (for example after compacting
+late rows), it moves to a new key and the sync swaps it.
 
 **`--rebuild`** drops the catalog table and re-registers every current file from
 scratch; use it for a clean slate or a schema change. It never deletes S3 data.
