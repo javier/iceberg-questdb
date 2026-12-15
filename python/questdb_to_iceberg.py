@@ -567,6 +567,12 @@ def sync_table(args, catalog, table, wanted, table_dir, partitions=None):
               "downcasting to microseconds (sub-us precision is dropped, data stays in place)")
 
     if tbl is None:
+        # Check before creating: a table created and then refused its partition spec would
+        # be left behind unpartitioned.
+        if args.ts_col not in file_schema.names or not pa.types.is_timestamp(file_schema.field(args.ts_col).type):
+            timestamps = [f.name for f in file_schema if pa.types.is_timestamp(f.type)]
+            raise SystemExit(f"--ts-col {args.ts_col!r} is not a timestamp column of the files; nothing was "
+                             f"created. Timestamp columns: {', '.join(timestamps) or 'none'}")
         print("\n--- file schema ---")
         print(file_schema)
         tbl = catalog.create_table(identifier, schema=file_schema, properties=props)
