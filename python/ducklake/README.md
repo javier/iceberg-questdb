@@ -95,7 +95,8 @@ python ducklake_register.py --all-tables --bucket YOUR_BUCKET --root YOUR_ROOT  
 
 `--all-tables` reconciles first, then syncs every QuestDB table with cold
 partitions; a table that fails does not stop the others, and the run exits
-non-zero. Each table carries its QuestDB directory in its comment
+non-zero (1 if a table failed, 3 if a table had a stale catalog, see
+[Keeping in sync](#keeping-in-sync)). Each table carries its QuestDB directory in its comment
 (`questdb-table-dir=fx_trades~701`), which QuestDB keeps across `RENAME TABLE`: a
 table renamed in QuestDB is renamed in DuckLake too, and one dropped in QuestDB is
 reported, or dropped with `--drop-missing`. A dropped DuckLake table's files become
@@ -139,6 +140,13 @@ nothing, and names the missing files. Recover with **`--rebuild`**, which drops 
 table and registers QuestDB's current files again (see the warning in
 [Keeping the source Parquet read-only](#keeping-the-source-parquet-read-only)).
 DuckDB 1.5 resolved such a delete from metadata alone and did not need this.
+
+Every sync checks that the files it is about to end still exist. If QuestDB already
+deleted one, it prints a stale-catalog warning: until then, queries over that
+partition read a file that no longer exists. A sync (or `--rebuild`) that then
+completes exits with code **3**, so monitoring can tell "synced, but too late" from
+a clean run (0) or a failure (1). The check asks the object store, not QuestDB,
+because `table_cold_partitions()` shows only each partition's newest object.
 
 The catalog is written to `questdb_lake.ducklake` in the working directory by
 default (git-ignored). Point any DuckDB session at it:

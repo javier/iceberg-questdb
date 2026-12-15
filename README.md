@@ -64,7 +64,8 @@ How to protect them, strongest first:
    QuestDB's. This is the only protection that also covers tools and people that do
    not go through these scripts. Per backend:
    - S3: `s3:GetObject` and `s3:ListBucket` only, no `s3:PutObject` or
-     `s3:DeleteObject`; a bucket policy can deny deletes to everyone else.
+     `s3:DeleteObject`; a bucket policy can deny writes and deletes under the root
+     to every principal except QuestDB's (example below).
    - Azure Blob Storage: a SAS with read and list permissions only, or the
      *Storage Blob Data Reader* role.
    - Google Cloud Storage: the *Storage Object Viewer* role (`roles/storage.objectViewer`).
@@ -89,6 +90,30 @@ How to protect them, strongest first:
    delete, GCS object versioning, filesystem snapshots) and keep QuestDB's own
    backups, as the QuestDB cold storage documentation recommends. They make a
    mistaken delete recoverable; they do not prevent it.
+
+An S3 bucket policy that leaves writing and deleting under the cold storage root to
+QuestDB alone, whatever permissions other roles are granted. Replace the bucket,
+root and QuestDB's role or user ARN (the identity in QuestDB's
+`cold.storage.object.store` credentials):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Sid": "OnlyQuestDBWritesColdStorage",
+    "Effect": "Deny",
+    "Principal": "*",
+    "Action": ["s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion",
+               "s3:PutObjectRetention", "s3:PutObjectLegalHold"],
+    "Resource": "arn:aws:s3:::BUCKET/ROOT/*",
+    "Condition": {"ArnNotEquals": {"aws:PrincipalArn": "arn:aws:iam::ACCOUNT:role/QUESTDB_ROLE"}}
+  }]
+}
+```
+
+An explicit deny wins over any allow, so this also covers administrators and roles
+created later. Test it before relying on it: a delete under the root from any other
+role should get `AccessDenied`, and QuestDB must still upload and garbage collect.
 
 ## Supported QuestDB versions
 
@@ -203,3 +228,12 @@ and a side-by-side [Iceberg vs DuckLake](python/ducklake/ICEBERG_VS_DUCKLAKE.md)
 comparison. Iceberg v3 keeps native nanoseconds, and so does DuckLake on DuckDB
 2.0+ (DuckDB 1.5 stored microseconds). Both point at one untouched copy of the
 data and can coexist over it.
+
+## Databricks
+
+For Databricks, see
+[javier/databricks-questdb](https://github.com/javier/databricks-questdb). It
+follows the same approach (QuestDB's `table_cold_partitions()` as the source of
+truth, the Parquet left in place, renames and drops followed), registering each
+QuestDB table as a Unity Catalog external Parquet table with one catalog partition
+per QuestDB partition.

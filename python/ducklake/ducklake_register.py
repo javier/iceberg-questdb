@@ -63,8 +63,9 @@ from urllib.parse import urlparse
 import duckdb
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from questdb_cold import (ColdStore, current_files, fetch_cold_partitions, fetch_table_dirs,  # noqa: E402
-                          listed_files, summarize, table_dir_of, table_name_from_prefix)
+from questdb_cold import (STALE_EXIT_CODE, ColdStore, current_files, fetch_cold_partitions,  # noqa: E402
+                          fetch_table_dirs, listed_files, stale_files, stale_warning, summarize, table_dir_of,
+                          table_name_from_prefix)
 
 # The DuckLake table comment that ties it to its QuestDB table directory, so --reconcile can
 # follow a RENAME TABLE (QuestDB keeps the directory and the object keys) and spot a DROP TABLE.
@@ -440,8 +441,12 @@ def rebuild(con, table, wanted):
     print(f"--rebuild: re-registered {len(files)} files")
 
 
-def sync(con, table, wanted, dry_run):
-    """Make the DuckLake table reference exactly the files in `wanted`, in one transaction."""
+def sync(con, table, wanted, dry_run, gone=None):
+    """Make the DuckLake table reference exactly the files in `wanted`, in one transaction.
+
+    `gone` are registered files already known to be deleted (sync_one checks them);
+    when None they are checked here.
+    """
     exists = table_exists(con, table)
     registered = registered_files(con, table) if exists else set()
     to_add = sorted(set(wanted) - registered)
@@ -461,12 +466,15 @@ def sync(con, table, wanted, dry_run):
         print("nothing to do; table is up to date")
         return
 
-    gone = missing_files(con, to_remove)
-    if gone:
-        print(f"{len(gone)} file(s) to remove no longer exist in object storage "
-              "(QuestDB garbage collected them before this sync ran):")
-        for f in gone:
-            print(f"  ! {f}")
+    if gone is None:
+        gone = missing_files(con, to_remove)
+        if gone:
+            print(f"{len(gone)} file(s) to remove no longer exist in object storage "
+                  "(QuestDB garbage collected them before this sync ran):")
+            for f in gone:
+                print(f"  ! {f}")
+    else:  # already reported by sync_one's stale-catalog warning
+        gone = [f for f in gone if f in to_remove]
 
     con.execute("BEGIN TRANSACTION;")
     try:
@@ -495,13 +503,28 @@ def sync(con, table, wanted, dry_run):
     print(f"committed: added {len(to_add)}, removed {len(to_remove)}")
 
 
-def sync_one(con, args, table, wanted, table_dir):
+def sync_one(con, args, table, wanted, table_dir, partitions=None):
+    """Sync one table. Returns the registered files QuestDB had already deleted (stale_files)."""
     print(f"\n===== {table} =====")
+    stale = None
+    if partitions:
+        registered = registered_files(con, table) if table_exists(con, table) else set()
+        stale = stale_files(registered - set(wanted), lambda f: not missing_files(con, [f]))
+        if stale:
+            print(stale_warning(stale))
     if args.rebuild and not args.dry_run:
         rebuild(con, table, wanted)
     else:
-        sync(con, table, wanted, args.dry_run)
+        sync(con, table, wanted, args.dry_run, gone=stale)
     tag_table(con, table, table_dir, args.dry_run)
+    return stale or []
+
+
+def exit_code(failures, stale):
+    """1 if anything failed, else 3 if a stale catalog was found (synced, but queries were wrong), else 0."""
+    if failures:
+        return 1
+    return STALE_EXIT_CODE if stale else 0
 
 
 def main():
@@ -532,6 +555,7 @@ def main():
 
     if args.all_tables:
         # Every QuestDB table with cold partitions. One table failing does not stop the others.
+        stale_tables = []
         for table in sorted(set(fetch_table_dirs(args.questdb).values())):
             try:
                 parts = fetch_cold_partitions(args.questdb, table)
@@ -542,11 +566,14 @@ def main():
                 if not files and not args.allow_empty:
                     print("no registrable files yet; skipped")
                     continue
-                sync_one(con, args, table, files, table_dir_of(parts))
+                if sync_one(con, args, table, files, table_dir_of(parts), parts):
+                    stale_tables.append(table)
             except (Exception, SystemExit) as e:  # noqa: BLE001 - report and carry on
                 failures += 1
                 print(f"FAILED {table}: {e}")
-        raise SystemExit(1 if failures else 0)
+        if stale_tables:
+            print(f"\nstale catalog found for: {', '.join(stale_tables)} (see the warnings above)")
+        raise SystemExit(exit_code(failures, stale_tables))
 
     if args.prefix is not None:
         wanted = listed_files([f for (f,) in con.execute(
@@ -557,10 +584,10 @@ def main():
                              "--allow-empty to empty the DuckLake table).")
         registered = registered_files(con, args.table) if table_exists(con, args.table) else set()
         refuse_field_ids(con, sorted(set(wanted) - registered))
-        table_dir = None
+        table_dir, partitions = None, None
     else:
         table_dir = table_dir_of(partitions)
-    sync_one(con, args, args.table, wanted, table_dir)
+    stale = sync_one(con, args, args.table, wanted, table_dir, partitions)
 
     if table_exists(con, args.table):
         count = con.execute(f'SELECT count(*) FROM lake."{args.table}";').fetchone()[0]
@@ -572,7 +599,7 @@ def main():
     print("\ntables now in the DuckLake catalog:")
     for r in con.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake' ORDER BY 1;").fetchall():
         print("  lake." + r[0])
-    raise SystemExit(1 if failures else 0)
+    raise SystemExit(exit_code(failures, stale))
 
 
 if __name__ == "__main__":

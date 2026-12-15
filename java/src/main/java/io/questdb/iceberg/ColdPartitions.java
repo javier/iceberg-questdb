@@ -171,6 +171,49 @@ final class ColdPartitions {
     return files;
   }
 
+  /** Exit code of a sync that found a stale catalog. 2 is taken: argument errors exit 2. */
+  static final int STALE_EXIT_CODE = 3;
+
+  /**
+   * Registered files that QuestDB had already deleted before this sync. {@code removed} are the files
+   * a sync takes out of the catalog; {@code exists} asks the object store. A removed file that no
+   * longer exists was garbage collected while the catalog still pointed at it: the sync ran less
+   * often than QuestDB's garbage collection grace period.
+   *
+   * <p>The object store is asked, not table_cold_partitions(): that function returns one row per
+   * partition (its newest active base), so a partition's previous base drops out of it as soon as
+   * the partition moves, long before QuestDB deletes it. A file whose check fails is not reported.
+   */
+  static List<String> staleFiles(List<String> removed, java.util.function.Predicate<String> exists) {
+    List<String> stale = new ArrayList<>();
+    for (String f : new TreeSet<>(removed)) {
+      try {
+        if (!exists.test(f)) {
+          stale.add(f);
+        }
+      } catch (RuntimeException e) {
+        // unknown is not stale
+      }
+    }
+    return stale;
+  }
+
+  /** The warning printed when a sync finds staleFiles(). */
+  static String staleWarning(List<String> stale) {
+    StringBuilder sb = new StringBuilder("WARNING: the catalog was stale: " + stale.size()
+        + " registered file(s) had already been deleted by QuestDB's garbage collection before this sync:");
+    for (int i = 0; i < Math.min(5, stale.size()); i++) {
+      sb.append("\n    ").append(stale.get(i));
+    }
+    if (stale.size() > 5) {
+      sb.append("\n    ... ").append(stale.size() - 5).append(" more");
+    }
+    return sb.append("\n  Until now, queries over those partitions read files that no longer exist (or still saw ")
+        .append("a dropped partition's rows until QuestDB deleted it). The sync has fixed the catalog. Run it ")
+        .append("more often than cold.storage.gc.partition.grace.period (30 minutes by default). Exit code ")
+        .append(STALE_EXIT_CODE).append(" flags this.").toString();
+  }
+
   /** A QuestDB Enterprise 5.0+ cold storage base key: {@code <table~id>/<partition ts>-<seqTxn>-<metadata version>/data.parquet}. */
   static final java.util.regex.Pattern ENTERPRISE_BASE_KEY =
       java.util.regex.Pattern.compile("[^/]+~\\d+/\\d+-\\d+-\\d+/data\\.parquet$");
