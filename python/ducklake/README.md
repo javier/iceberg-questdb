@@ -62,18 +62,30 @@ that, both the CLI and the scripts here can read S3 with no further auth.
 
 ## Register
 
-Flags mirror the Iceberg tools; nothing is hardcoded. `--table`, `--bucket` and
-`--root` are required (`--bucket`/`--root` are the `bucket=`/`root=` of QuestDB's
-`cold.storage.object.store`), and the DuckLake table has the QuestDB table's name.
+Flags mirror the Iceberg tools; nothing is hardcoded. `--bucket` and `--root` are
+required (the `bucket=`/`root=` of QuestDB's `cold.storage.object.store`), plus
+`--table` or `--all-tables`, and each DuckLake table has the QuestDB table's name.
 The QuestDB connect string (QWP, `wss::addr=HOST:9000;token=...;`) comes from
-`--questdb` or `$QDB_CLIENT_CONF`. One table per run.
+`--questdb` or `$QDB_CLIENT_CONF`.
 
 ```bash
 export QDB_CLIENT_CONF='wss::addr=YOUR_QUESTDB_HOST:9000;token=YOUR_TOKEN;'
-python ducklake_register.py --table YOUR_TABLE --bucket YOUR_BUCKET --root YOUR_ROOT
-python ducklake_register.py --table ... --bucket ... --root ... --dry-run   # print the plan only
-python ducklake_register.py --table ... --bucket ... --root ... --fresh     # recreate the catalog file first
+python ducklake_register.py --all-tables --bucket YOUR_BUCKET --root YOUR_ROOT   # every table, the command to schedule
+python ducklake_register.py --table YOUR_TABLE --bucket ... --root ...             # one table
+python ducklake_register.py --all-tables --bucket ... --root ... --dry-run         # print the plan only
+python ducklake_register.py --table ... --bucket ... --root ... --fresh            # recreate the catalog file first
 ```
+
+`--all-tables` reconciles first, then syncs every QuestDB table with cold
+partitions; a table that fails does not stop the others, and the run exits
+non-zero. Each table carries its QuestDB directory in its comment
+(`questdb-table-dir=fx_trades~701`), which QuestDB keeps across `RENAME TABLE`: a
+table renamed in QuestDB is renamed in DuckLake too, and one dropped in QuestDB is
+reported, or dropped with `--drop-missing`. A dropped DuckLake table's files become
+eligible for `ducklake_cleanup_old_files`, which is one more reason never to run it
+on this catalog. `--reconcile` on its own runs only that step. See
+[Sync everything on a schedule](../README.md#sync-everything-on-a-schedule) for the
+safety rules.
 
 Schema is derived from the Parquet itself: DuckDB infers `UUID`, `DOUBLE[][]`
 (the nested order book), `VARCHAR`, etc. Timestamps are declared `TIMESTAMPTZ`

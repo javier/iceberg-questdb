@@ -53,26 +53,42 @@ mvn -f java/pom.xml package -DskipTests
 ```bash
 export QDB_CLIENT_CONF='wss::addr=YOUR_QUESTDB_HOST:9000;token=YOUR_TOKEN;'
 
-java -jar java/target/questdb-to-iceberg.jar \
-  --table     YOUR_TABLE \
+# sync every QuestDB table that has cold partitions (the command to schedule)
+java -jar java/target/questdb-to-iceberg.jar --all-tables \
   --bucket    YOUR_DATA_BUCKET \
   --root      YOUR_COLD_STORAGE_ROOT \
   --region    YOUR_REGION \
   --warehouse s3://YOUR_ICEBERG_BUCKET/warehouse \
   --timestamp-mode v3
+
+# or one table
+java -jar java/target/questdb-to-iceberg.jar --table YOUR_TABLE \
+  --bucket ... --root ... --region ... --warehouse ... --timestamp-mode v3
 ```
 
-Flags mirror the Python tool: `--table`, `--bucket`, `--root`, `--region`,
-`--warehouse` (required; `--bucket`/`--root` are the `bucket=`/`root=` of QuestDB's
-`cold.storage.object.store`), `--questdb` (defaults to `$QDB_CLIENT_CONF`), plus
-`--namespace` (default `questdb`), `--catalog-db` (default `iceberg_catalog.db`, a
-local SQLite file; accepts a full `jdbc:` URI too), `--ts-col` (default
-`timestamp`), `--profile`, `--sample-rows`, `--dry-run`, `--allow-empty`,
-`--rebuild`, and the Java-only `--timestamp-mode` (`v2` default, or `v3`). The
-warehouse must be an `s3://` location. `--prefix PREFIX` replaces `--root` for
-Parquet you copied yourself; see the note in the [Python README](../python/README.md#usage).
+Flags mirror the Python tool: `--bucket`, `--root`, `--region`, `--warehouse`
+(required; `--bucket`/`--root` are the `bucket=`/`root=` of QuestDB's
+`cold.storage.object.store`), `--table` or `--all-tables`, `--questdb` (defaults
+to `$QDB_CLIENT_CONF`), `--reconcile`, `--drop-missing`, plus `--namespace`
+(default `questdb`), `--catalog-db` (default `iceberg_catalog.db`, a local SQLite
+file; accepts a full `jdbc:` URI too), `--ts-col` (default `timestamp`),
+`--profile`, `--sample-rows`, `--dry-run`, `--allow-empty`, `--rebuild`, and the
+Java-only `--timestamp-mode` (`v2` default, or `v3`). The warehouse must be an
+`s3://` location. `--prefix PREFIX` replaces `--root` for Parquet you copied
+yourself; see the note in the [Python README](../python/README.md#usage).
 
 The Iceberg table is `<namespace>.<table>`.
+
+`--all-tables` is the command to schedule (every 15 minutes is a good default). It
+reconciles first, renaming the Iceberg table when QuestDB renames a table and, with
+`--drop-missing`, dropping it (never purging) when QuestDB drops one, then syncs
+every table with cold partitions. Both this tool and the Python one mark their
+tables `questdb.registered-by=questdb`, and either one's reconcile renames or
+drops both tools' tables, each keeping its own name suffix (empty here, `_v2` for
+Python). Syncing stays per tool: each syncs only the tables it names, and the
+Python tool cannot write the format-version 3 tables this one creates in v3 mode.
+See [Sync everything on a schedule](../python/README.md#sync-everything-on-a-schedule)
+in the Python README for how tables are matched and the safety rules.
 
 ### Keeping the table in sync
 

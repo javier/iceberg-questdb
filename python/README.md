@@ -41,38 +41,80 @@ The dataset is an FX order book: `timestamp`, `symbol`, `bids` and `asks` as
 
 ## Usage
 
-Nothing site-specific is hardcoded: `--table`, `--bucket`, `--root`, `--region`
-and `--warehouse` are required. `--bucket` and `--root` are the `bucket=` and
-`root=` of QuestDB's `cold.storage.object.store` setting. Keep `--warehouse` (where
-Iceberg writes table metadata) in a bucket **separate from your data bucket** — the
-script never assumes one. Put the QuestDB connect string in `QDB_CLIENT_CONF` so the
-credentials stay off the command line. Fill in your own values:
+Nothing site-specific is hardcoded: `--bucket`, `--root`, `--region` and
+`--warehouse` are required, plus `--table` or `--all-tables`. `--bucket` and
+`--root` are the `bucket=` and `root=` of QuestDB's `cold.storage.object.store`
+setting. Keep `--warehouse` (where Iceberg writes table metadata) in a bucket
+**separate from your data bucket**: the script never assumes one. Put the QuestDB
+connect string in `QDB_CLIENT_CONF` so the credentials stay off the command line.
+Fill in your own values:
 
 ```bash
 export QDB_CLIENT_CONF='wss::addr=YOUR_QUESTDB_HOST:9000;token=YOUR_TOKEN;'
 
-# first run: create the table and register every cold partition
-python questdb_to_iceberg.py \
-  --table     YOUR_TABLE \
+# sync every QuestDB table that has cold partitions (the command to schedule)
+python questdb_to_iceberg.py --all-tables \
   --bucket    YOUR_DATA_BUCKET \
   --root      YOUR_COLD_STORAGE_ROOT \
   --region    YOUR_REGION \
   --warehouse s3://YOUR_ICEBERG_BUCKET/warehouse
 
-# re-run on a schedule to keep the table in sync (see below)
-python questdb_to_iceberg.py --table ... --bucket ... --root ... --region ... --warehouse ...
+# or sync one table
+python questdb_to_iceberg.py --table YOUR_TABLE --bucket ... --root ... --region ... --warehouse ...
 
-# print what a sync would add and remove, commit nothing
-python questdb_to_iceberg.py --table ... --bucket ... --root ... --region ... --warehouse ... --dry-run
+# print what a sync would change, commit nothing
+python questdb_to_iceberg.py --all-tables --bucket ... --root ... --region ... --warehouse ... --dry-run
 
-# drop and re-register from scratch (catalog only; S3 data untouched)
+# drop and re-register one table from scratch (catalog only; S3 data untouched)
 python questdb_to_iceberg.py --table ... --bucket ... --root ... --region ... --warehouse ... --rebuild
 ```
 
-Key flags (`--help` for all): `--table`, `--bucket`, `--root`, `--region`,
-`--warehouse` (required), `--questdb` (defaults to `$QDB_CLIENT_CONF`), plus
-`--profile`, `--sso-profile`, `--namespace`, `--catalog-db`, `--ts-col`,
-`--dry-run`, `--allow-empty`, `--rebuild`, `--sample-rows`.
+Key flags (`--help` for all): `--bucket`, `--root`, `--region`, `--warehouse`
+(required), `--table` or `--all-tables`, `--questdb` (defaults to
+`$QDB_CLIENT_CONF`), `--reconcile`, `--drop-missing`, plus `--profile`,
+`--sso-profile`, `--namespace`, `--catalog-db`, `--ts-col`, `--dry-run`,
+`--allow-empty`, `--rebuild`, `--sample-rows`.
+
+### Sync everything on a schedule
+
+`--all-tables` is the one command to run from cron (every 15 minutes is a good
+default, comfortably inside QuestDB's 30-minute garbage collection grace period):
+
+```bash
+*/15 * * * * QDB_CLIENT_CONF='wss::addr=...;token=...;' python /path/to/questdb_to_iceberg.py \
+  --all-tables --bucket ... --root ... --region ... --warehouse ... --sample-rows 0
+```
+
+Each run first reconciles the catalog with QuestDB, then syncs every QuestDB table
+that has cold partitions, creating Iceberg tables for new ones. A table that fails
+does not stop the others, and the run exits non-zero if any failed, so cron or your
+monitoring can alert on it.
+
+The reconcile step follows QuestDB's table lifecycle. Every table this tool or the
+Java tool syncs is marked `questdb.registered-by=questdb` and carries its QuestDB
+table directory (e.g. `fx_trades~701`) as `questdb.table-dir`, plus the suffix its
+name adds to the QuestDB name as `questdb.name-suffix` (`_v2` here, empty for the
+Java tool). QuestDB keeps the directory, and every object key, across
+`RENAME TABLE`:
+
+- **Renamed in QuestDB:** the Iceberg table is renamed to match, keeping its suffix
+  (`t_v2` becomes `new_v2`, a Java `t` becomes `new`). It is a catalog rename only:
+  nothing is re-registered, the table's metadata is not rewritten, and its history
+  is kept.
+- **Dropped in QuestDB:** reported. With `--drop-missing`, the Iceberg table is
+  dropped, never purged, so only its metadata goes; QuestDB deletes the objects
+  after `cold.storage.gc.table.grace.period`. Dropping is opt-in because a table
+  can also disappear from QuestDB's `tables()` when the credentials lose permission
+  to see it. If QuestDB lists no tables at all, nothing is treated as dropped.
+
+Only tables marked `questdb.registered-by=questdb` are ever renamed or dropped,
+and renames and drops are catalog operations that work the same whichever tool
+registered the table, so either tool's reconcile handles both tools' tables in a
+shared catalog. Syncing files is different: a tool only syncs the tables it names
+(`<table>_v2` here, `<table>` for Java), and this tool refuses to write an Iceberg
+format-version 3 table, which PyIceberg cannot write; sync those with the Java
+tool. `--reconcile` on its own runs just the reconcile step. A single-table job
+still pointing at a table's old name fails with a hint to run `--reconcile`.
 
 The Iceberg **table name is the QuestDB table name**. `--namespace` (default
 `questdb`) is prepended, and a **`_v2` suffix is always appended**, so `--table

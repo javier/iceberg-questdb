@@ -96,10 +96,53 @@ final class ColdPartitions {
         }
       }).submit().await();
     } catch (QueryException e) {
-      throw new IllegalStateException("QuestDB query failed for table '" + table + "': "
-          + (error[0] != null ? error[0] : e.getMessage()), e);
+      String msg = error[0] != null ? error[0] : e.getMessage();
+      String hint = msg != null && msg.contains("does not exist")
+          ? " If the table was renamed or dropped in QuestDB, run with --reconcile to follow it." : "";
+      throw new IllegalStateException("QuestDB query failed for table '" + table + "': " + msg + "." + hint, e);
     }
     return rows;
+  }
+
+  /** Map every table directory QuestDB knows to the table's current name. */
+  static Map<String, String> fetchTableDirs(String conf) throws InterruptedException {
+    Map<String, String> dirs = new LinkedHashMap<>();
+    String[] error = new String[1];
+    try (QuestDB db = QuestDB.connect(conf); Query q = db.borrowQuery()) {
+      q.sql("SELECT table_name, directoryName FROM tables()").handler(new QwpColumnBatchHandler() {
+        @Override
+        public void onBatch(QwpColumnBatch batch) {
+          for (int row = 0; row < batch.getRowCount(); row++) {
+            dirs.put(batch.getString(1, row), batch.getString(0, row));
+          }
+        }
+
+        @Override
+        public void onEnd(long totalRows) {}
+
+        @Override
+        public void onError(byte status, String message) {
+          error[0] = message;
+        }
+      }).submit().await();
+    } catch (QueryException e) {
+      throw new IllegalStateException("QuestDB query failed listing tables: "
+          + (error[0] != null ? error[0] : e.getMessage()), e);
+    }
+    return dirs;
+  }
+
+  /**
+   * QuestDB's directory for the table (e.g. {@code fx_trades~701}), from its object keys. The directory
+   * survives RENAME TABLE, so it identifies the table across renames. Null when there are no partitions.
+   */
+  static String tableDirOf(List<ColdPartition> partitions) {
+    for (ColdPartition p : partitions) {
+      String path = p.path().replaceAll("^/+", "");
+      int slash = path.indexOf('/');
+      return slash < 0 ? path : path.substring(0, slash);
+    }
+    return null;
   }
 
   /** URI of the cold storage root, with a trailing slash; root is the root= of cold.storage.object.store. */
