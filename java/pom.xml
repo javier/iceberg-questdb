@@ -15,7 +15,7 @@
     <iceberg.version>1.11.0</iceberg.version>
     <awssdk.version>2.31.0</awssdk.version>
     <parquet.version>1.17.1</parquet.version>
-    <hadoop.version>3.4.1</hadoop.version>
+    <hadoop.version>3.4.2</hadoop.version>
   </properties>
 
   <dependencyManagement>
@@ -63,6 +63,30 @@
     <dependency>
       <groupId>org.apache.iceberg</groupId>
       <artifactId>iceberg-aws-bundle</artifactId>
+      <version>${iceberg.version}</version>
+      <scope>runtime</scope>
+    </dependency>
+    <!-- ADLSFileIO (Azure Blob Storage) and GCSFileIO (Google Cloud Storage), picked per URI
+         scheme by ResolvingFileIO, with their bundled SDKs -->
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-azure</artifactId>
+      <version>${iceberg.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-azure-bundle</artifactId>
+      <version>${iceberg.version}</version>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-gcp</artifactId>
+      <version>${iceberg.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.iceberg</groupId>
+      <artifactId>iceberg-gcp-bundle</artifactId>
       <version>${iceberg.version}</version>
       <scope>runtime</scope>
     </dependency>
@@ -127,6 +151,17 @@
         <exclusion><groupId>org.apache.avro</groupId><artifactId>*</artifactId></exclusion>
         <exclusion><groupId>com.google.protobuf</groupId><artifactId>*</artifactId></exclusion>
         <exclusion><groupId>dnsjava</groupId><artifactId>dnsjava</artifactId></exclusion>
+      </exclusions>
+    </dependency>
+
+    <!-- HadoopFileIO (file:// cold storage, e.g. an NFS mount) needs hadoop-auth's
+         UserGroupInformation helpers, but none of its Kerberos/ZooKeeper dependencies -->
+    <dependency>
+      <groupId>org.apache.hadoop</groupId>
+      <artifactId>hadoop-auth</artifactId>
+      <version>${hadoop.version}</version>
+      <exclusions>
+        <exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion>
       </exclusions>
     </dependency>
 

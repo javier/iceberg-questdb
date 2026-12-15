@@ -9,5 +9,6 @@
 pyiceberg~=0.10.0
 pyarrow>=14          # PyIceberg FileIO + reading the QuestDB Parquet schema
 sqlalchemy>=2.0      # required by PyIceberg's SqlCatalog
-boto3>=1.34          # AWS credential resolution
+boto3>=1.34          # AWS credential resolution (S3 cold storage or warehouse)
 questdb[dataframe]>=6.0  # QWP client: table_cold_partitions() (Python 3.10+)
+# adlfs>=2024.7       # only for Azure Blob Storage cold storage (PyIceberg reads abfss:// through it)

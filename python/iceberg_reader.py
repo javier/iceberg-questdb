@@ -14,7 +14,11 @@ Two modes:
 Works against catalogs written by either implementation, including v3 tables
 created by the Java version (PyIceberg can read v3 even though it cannot write it).
 AWS auth mirrors questdb_to_iceberg.py: replace get_aws_credentials() to taste.
+For data on Azure Blob Storage, Google Cloud Storage or a filesystem, pass the
+same --store (or QDB_COLD_STORE) as the registration tool, which then supplies
+the storage credentials exactly as it does when registering.
 """
+import os
 import argparse
 import subprocess
 from collections import namedtuple
@@ -71,7 +75,12 @@ def build_catalog(args):
         props.setdefault("uri", args.catalog_db)
     if args.warehouse:
         props.setdefault("warehouse", args.warehouse)
-    if not args.no_aws and "s3.access-key-id" not in props:
+    if args.store:
+        from questdb_cold import ColdStore
+        from questdb_to_iceberg import storage_props  # the registration tool's credentials boundary
+        for k, v in storage_props(args, ColdStore.parse(args.store)).items():
+            props.setdefault(k, v)
+    elif not args.no_aws and "s3.access-key-id" not in props:
         creds = get_aws_credentials(args.profile, args.sso_profile)
         props.update(catalog_s3_props(creds, args.region))
     return load_catalog(args.catalog_name, **props)
@@ -85,6 +94,9 @@ def parse_args():
                    help="extra catalog property, repeatable; overrides convenience flags (e.g. uri=…, credential=id:secret)")
     p.add_argument("--catalog-db", default="sqlite:///iceberg_catalog.db", help="sql catalog DB URI (maps to the catalog `uri` for --catalog-type sql)")
     p.add_argument("--warehouse", default=None, help="warehouse URI (optional; table metadata paths are absolute)")
+    p.add_argument("--store", default=os.environ.get("QDB_COLD_STORE"),
+                   help="QuestDB's cold.storage.object.store string, as given to the registration tool; "
+                        "supplies the storage credentials for any backend. Defaults to $QDB_COLD_STORE")
     p.add_argument("--region", default=None, help="AWS region for S3 storage access")
     p.add_argument("--profile", default="default", help="AWS profile name")
     p.add_argument("--sso-profile", default=None, help="AWS SSO profile for `aws sso login`")

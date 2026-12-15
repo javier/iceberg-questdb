@@ -5,7 +5,7 @@
 > `ducklake_expire_snapshots`, `ducklake_cleanup_old_files`, compaction or
 > `CHECKPOINT` on these catalogs: they delete or rewrite QuestDB's files, and after
 > a table drop or `--rebuild`, cleanup deletes even the live ones. Give DuckLake
-> read-only S3 credentials on the QuestDB bucket. See
+> read-only access to QuestDB's cold storage. See
 > [Keeping the source Parquet read-only](#keeping-the-source-parquet-read-only) and
 > [Protecting QuestDB's files from deletion](../../README.md#protecting-questdbs-files-from-deletion).
 
@@ -23,11 +23,11 @@ format. The same bytes can be consumed three ways:
 | **DuckLake** | `ducklake_register.py` (this folder) | nanoseconds on DuckDB 2.0+, microseconds on 1.5 ([details](#nanosecond-timestamps-depend-on-the-duckdb-version)) |
 | **Raw DuckDB** | `read_parquet` over the paths `table_cold_partitions()` returns | same as DuckLake |
 
-Which files make up a table comes from QuestDB, not from an S3 listing: from
+Which files make up a table comes from QuestDB, not from listing the bucket: from
 QuestDB Enterprise 5.0, every version of a partition has its own key, and a
 partition moves to a new key when it is re-uploaded or its late rows are
 compacted. See
-[Why the files come from QuestDB](../README.md#why-the-files-come-from-questdb-not-from-an-s3-listing)
+[Why the files come from QuestDB](../README.md#why-the-files-come-from-questdb-not-from-listing-the-bucket)
 in the Python README.
 
 ## Setup
@@ -36,8 +36,9 @@ in the Python README.
 pip install -r requirements.txt
 ```
 
-The `aws`, `httpfs`, and `ducklake` DuckDB extensions auto-install on first run
-(needs network to the DuckDB extension repository).
+The `httpfs` and `ducklake` DuckDB extensions, plus `aws` for S3 or `azure` for Azure
+Blob Storage, auto-install on first run (needs network to the DuckDB extension
+repository).
 
 Use **DuckDB 1.5 or newer** (Python 3.10+). The register script switches off
 DuckLake compaction on the catalog with the `auto_compact` option, which exists
@@ -46,34 +47,50 @@ from DuckLake 0.4 / DuckDB 1.5 onwards; see
 On an older build the script still runs and simply skips that step with a note,
 but the catalog it writes with 1.5+ is DuckLake format version 1.0.
 
-## AWS credentials
+## Storage credentials
 
-Auth is handled outside Python. Source the wrapper to put temporary creds for
-the `questdb-dev` account (337384507863) into your shell; DuckDB reads them via
-its `credential_chain`:
+The tool never uses credentials from `--store`; `create_secrets()` builds one DuckDB
+secret from the environment, and it should give read-only access:
 
-```bash
-source duck_with_aws_credentials.sh
-```
+- **S3**: auth is handled outside Python. Source the wrapper to put temporary creds
+  for the `questdb-dev` account (337384507863) into your shell; DuckDB reads them via
+  its `credential_chain`:
 
-It does the SSO login (`sso-main`) if needed, then
-`aws configure export-credentials --profile questdb-dev --format env`. After
-that, both the CLI and the scripts here can read S3 with no further auth.
+  ```bash
+  source duck_with_aws_credentials.sh
+  ```
+
+  It does the SSO login (`sso-main`) if needed, then
+  `aws configure export-credentials --profile questdb-dev --format env`. After
+  that, both the CLI and the scripts here can read S3 with no further auth.
+- **Azure Blob Storage**: `AZURE_STORAGE_SAS_TOKEN` (a SAS with read and list
+  permissions only, recommended), else `AZURE_STORAGE_KEY`, else DuckDB's
+  `credential_chain` (`az login`, managed identity). Files are registered as
+  `az://container/...` (the Blob API, which works on every storage account type).
+- **Google Cloud Storage**: DuckDB reads GCS through its S3-compatible API with an
+  HMAC key, in `GCS_HMAC_KEY_ID` and `GCS_HMAC_SECRET` (a key for a service account
+  with *Storage Object Viewer*). `STORAGE_EMULATOR_HOST` points it at an emulator.
+- **Filesystem** (NFS): none. Every machine that reads the catalog must mount the
+  share at the same path.
 
 ## Register
 
-Flags mirror the Iceberg tools; nothing is hardcoded. `--bucket` and `--root` are
-required (the `bucket=`/`root=` of QuestDB's `cold.storage.object.store`), plus
-`--table` or `--all-tables`, and each DuckLake table has the QuestDB table's name.
-The QuestDB connect string (QWP, `wss::addr=HOST:9000;token=...;`) comes from
+Flags mirror the Iceberg tools; nothing is hardcoded. `--store` is QuestDB's own
+`cold.storage.object.store` value (or set `QDB_COLD_STORE`); see
+[Storage backends](../../README.md#storage-backends). For S3, `--bucket` and
+`--root` (the `bucket=`/`root=` of that setting) still work as a shorthand. Pass
+`--table` or `--all-tables`; each DuckLake table has the QuestDB table's name. The
+QuestDB connect string (QWP, `wss::addr=HOST:9000;token=...;`) comes from
 `--questdb` or `$QDB_CLIENT_CONF`.
 
 ```bash
 export QDB_CLIENT_CONF='wss::addr=YOUR_QUESTDB_HOST:9000;token=YOUR_TOKEN;'
-python ducklake_register.py --all-tables --bucket YOUR_BUCKET --root YOUR_ROOT   # every table, the command to schedule
-python ducklake_register.py --table YOUR_TABLE --bucket ... --root ...             # one table
-python ducklake_register.py --all-tables --bucket ... --root ... --dry-run         # print the plan only
-python ducklake_register.py --table ... --bucket ... --root ... --fresh            # recreate the catalog file first
+export QDB_COLD_STORE='s3::bucket=YOUR_BUCKET;root=YOUR_ROOT;region=YOUR_REGION;'
+python ducklake_register.py --all-tables              # every table, the command to schedule
+python ducklake_register.py --table YOUR_TABLE        # one table
+python ducklake_register.py --all-tables --dry-run    # print the plan only
+python ducklake_register.py --table ... --fresh       # recreate the catalog file first
+python ducklake_register.py --all-tables --bucket YOUR_BUCKET --root YOUR_ROOT   # the S3 shorthand
 ```
 
 `--all-tables` reconciles first, then syncs every QuestDB table with cold
@@ -89,10 +106,13 @@ safety rules.
 
 Schema is derived from the Parquet itself: DuckDB infers `UUID`, `DOUBLE[][]`
 (the nested order book), `VARCHAR`, etc. Timestamps are declared `TIMESTAMPTZ`
-and ns columns are flagged in the output (see below). `--region` is optional (it
-falls back to `AWS_DEFAULT_REGION`, which the wrapper sets); `--catalog` defaults
-to `questdb_lake.ducklake` in the working directory. `--prefix PREFIX` replaces
-`--root` for Parquet you copied yourself; see the note in the
+and ns columns are flagged in the output (see below). Array columns are `BLOB`
+unless QuestDB wrote them as Parquet lists (see
+[Array columns](../../README.md#array-columns)); a table mixing both is refused.
+For S3 the region comes from `region=` in the store, or `--region` with the
+shorthand, else `AWS_DEFAULT_REGION`, which the wrapper sets; `--catalog` defaults
+to `questdb_lake.ducklake` in the working directory. `--prefix PREFIX` lists
+Parquet you copied yourself instead of asking QuestDB; see the note in the
 [Python README](../README.md#usage).
 
 ### Keeping in sync
@@ -102,7 +122,7 @@ QuestDB now serves are added with `ducklake_add_data_files`, and files it no lon
 serves (a partition that moved to a new object, or was dropped or expired) are
 ended with `DELETE FROM lake.<table> WHERE filename = '<path>'`. A delete that
 covers a whole file ends that file in the catalog; it writes no delete file and
-nothing to the DuckLake data path, and nothing in S3 is ever touched. The script
+nothing to the DuckLake data path, and nothing in cold storage is ever touched. The script
 sets `data_inlining_row_limit = 0` on the catalog because with inlining on, DuckLake
 records such a delete as inlined row deletes and keeps the file referenced, so
 scans fail once QuestDB deletes the object. A normal sync never drops the table.
@@ -130,7 +150,7 @@ SELECT * FROM lake.trades LIMIT 5;
 
 ### How long registration takes, and recovering from an interrupted run
 
-`ducklake_add_data_files` reads **every Parquet footer over S3** to record
+`ducklake_add_data_files` reads **every Parquet footer from cold storage** to record
 per-file row counts and column stats. Budget roughly **1 second per file**: a
 few hundred partitions is a few **minutes**, and the script prints nothing until
 a table finishes, so a first-time register looks like it hangs when it is just
@@ -156,7 +176,7 @@ never commits, so the catalog keeps its previous state; a dangling
 file itself is in doubt, rebuild it from scratch:
 
 ```bash
-python ducklake_register.py --table ... --bucket ... --root ... --fresh
+python ducklake_register.py --table ... --fresh
 ```
 
 `--fresh` deletes the catalog file (and its `.wal`) and registers every current
@@ -197,11 +217,12 @@ function; as used, nothing here deletes or rewrites the Parquet.
 As an **extra precaution**, and the only one that also covers
 access that does *not* go through these scripts (a manual `CHECKPOINT`, an older
 client that cannot set `auto_compact`, a future auto-maintenance default, a bug),
-you can also make it structural at the bucket: give the DuckLake credentials
-read-only access to the cold-storage bucket (`s3:GetObject` and `s3:ListBucket`,
-without `s3:PutObject` / `s3:DeleteObject`). Then QuestDB is the only writer and
-every other client, DuckLake included, can only list and read. The same posture
-suits the Iceberg path over the same Parquet.
+you can also make it structural at the storage: give the DuckLake credentials
+read-only access to the cold storage (on S3, `s3:GetObject` and `s3:ListBucket`
+without `s3:PutObject` / `s3:DeleteObject`; on Azure, a read and list SAS; on GCS,
+*Storage Object Viewer*; on NFS, a read-only mount). Then QuestDB is the only
+writer and every other client, DuckLake included, can only list and read. The same
+posture suits the Iceberg path over the same Parquet.
 
 ## Query
 
