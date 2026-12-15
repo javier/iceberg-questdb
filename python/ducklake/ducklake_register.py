@@ -43,25 +43,28 @@ nanosecond-with-timezone type and surfaced them as microsecond TIMESTAMPTZ.
 Nanosecond columns are flagged in the output with which of the two applies. The
 Parquet on S3 is untouched either way, so the ns detail is never lost from storage.
 
-AWS auth: this script expects AWS credentials to already be in the environment,
-and picks them up via DuckDB's credential_chain. Populate the environment first,
-e.g. with the wrapper described in README.md:
+Storage: any backend QuestDB cold storage uses (S3, Azure Blob Storage, Google Cloud
+Storage, or a filesystem such as an NFS mount), given as QuestDB's own
+cold.storage.object.store string with --store. Credentials come from the
+environment, never from that string (see create_secrets()). For S3, populate the
+environment first, e.g. with the wrapper described in README.md:
 
     source duck_with_aws_credentials.sh
     export QDB_CLIENT_CONF='wss::addr=HOST:9000;token=...;'
-    python ducklake_register.py --table YOUR_TABLE --bucket YOUR_BUCKET --root YOUR_ROOT
+    python ducklake_register.py --table YOUR_TABLE --store 's3::bucket=B;root=cold;region=R;'
     python ducklake_register.py ... --dry-run   # print the plan, commit nothing
     python ducklake_register.py ... --fresh     # recreate the catalog file
 """
 import argparse
 import os
 import sys
+from urllib.parse import urlparse
 
 import duckdb
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from questdb_cold import (current_files, fetch_cold_partitions, fetch_table_dirs, listed_files,  # noqa: E402
-                          root_uri, summarize, table_dir_of, table_name_from_prefix)
+from questdb_cold import (ColdStore, current_files, fetch_cold_partitions, fetch_table_dirs,  # noqa: E402
+                          listed_files, summarize, table_dir_of, table_name_from_prefix)
 
 # The DuckLake table comment that ties it to its QuestDB table directory, so --reconcile can
 # follow a RENAME TABLE (QuestDB keeps the directory and the object keys) and spot a DROP TABLE.
@@ -87,15 +90,22 @@ def parse_args():
     p.add_argument("--drop-missing", action="store_true",
                    help="with --reconcile / --all-tables: drop DuckLake tables whose QuestDB table no longer "
                         "exists. Off by default: a table hidden by permissions looks dropped too")
-    p.add_argument("--bucket", help="S3 bucket holding the Parquet (required to sync)")
+    p.add_argument("--store", default=os.environ.get("QDB_COLD_STORE"),
+                   help="QuestDB's cold storage, as its cold.storage.object.store string: "
+                        "'s3::bucket=B;root=R;region=REGION;', 'azblob::endpoint=E;container=C;root=R;"
+                        "account_name=A;', 'gcs::bucket=B;root=R;' or 'fs::root=/mnt/cold;'. Defaults to "
+                        "$QDB_COLD_STORE. Credential settings in it are ignored")
+    p.add_argument("--bucket", help="S3 shorthand for --store: the bucket holding the Parquet")
     src = p.add_mutually_exclusive_group()
     src.add_argument("--root",
-                     help="QuestDB source (Enterprise cold storage): the root= of cold.storage.object.store, "
-                          "e.g. cold; '' for none. Files come from table_cold_partitions() over QWP")
+                     help="S3 shorthand for --store: the root= of cold.storage.object.store, e.g. cold; "
+                          "'' for none. Files come from table_cold_partitions() over QWP")
     src.add_argument("--prefix",
                      help="listing source (QuestDB open source, or Parquet you copied yourself): every "
-                          ".parquet under s3://BUCKET/PREFIX is the table")
-    p.add_argument("--region", default=None, help="AWS region for S3 (else AWS_DEFAULT_REGION)")
+                          ".parquet under PREFIX in the store's bucket or container (an absolute directory "
+                          "for fs) is the table")
+    p.add_argument("--region", default=None, help="AWS region, for --bucket (else region= in --store, "
+                                                  "or AWS_DEFAULT_REGION)")
     p.add_argument("--catalog", default="questdb_lake.ducklake",
                    help="DuckLake catalog file (metadata)")
     p.add_argument("--data-path", default="ducklake_data",
@@ -111,13 +121,27 @@ def parse_args():
                         "so a wrong table name cannot empty the DuckLake table)")
     p.add_argument("--sample-rows", type=int, default=3)
     args = p.parse_args()
+    if args.store and args.bucket is not None:
+        p.error("pass either --store or the S3 shorthand --bucket/--root, not both")
+    if args.store and args.root is not None:
+        p.error("--root is part of --store (its root= setting); use --prefix for another location")
+    args.cold_store = None
+    if args.store:
+        args.cold_store = ColdStore.parse(args.store)
+    elif args.bucket is not None:
+        if args.root is None and args.prefix is None:
+            p.error("with --bucket, pass --root (QuestDB source) or --prefix (listing)")
+        args.cold_store = ColdStore("s3", {"bucket": args.bucket, "root": args.root or "",
+                                           "region": args.region or ""})
+    if args.cold_store is not None and args.prefix is not None:
+        args.cold_store = args.cold_store.with_root(args.prefix)
     syncing = args.table is not None or args.all_tables or args.prefix is not None
     if args.reconcile and not syncing:
         if not args.questdb:
             p.error("--reconcile needs --questdb (or QDB_CLIENT_CONF)")
         return args
-    if args.bucket is None or (args.root is None and args.prefix is None):
-        p.error("to sync, pass --bucket and one source: --root (QuestDB) or --prefix (listing)")
+    if args.cold_store is None:
+        p.error("to sync, pass --store (or $QDB_COLD_STORE), or the S3 shorthand --bucket and --root")
     if args.prefix is not None:
         if args.all_tables or args.reconcile:
             p.error("--all-tables and --reconcile need the QuestDB source (--root)")
@@ -125,9 +149,9 @@ def parse_args():
             args.table = table_name_from_prefix(args.prefix)
     else:
         if not args.table and not args.all_tables:
-            p.error("with --root, pass --table or --all-tables")
+            p.error("with the QuestDB source, pass --table or --all-tables")
         if not args.questdb:
-            p.error("--questdb is required with --root (or set QDB_CLIENT_CONF)")
+            p.error("the QuestDB source needs --questdb (or QDB_CLIENT_CONF)")
     if args.all_tables and args.rebuild:
         p.error("--rebuild works on one --table at a time")
     return args
@@ -201,17 +225,83 @@ def refuse_field_ids(con, paths):
                 "exports). Copy the partitions with ../copy_without_field_ids.py instead.")
 
 
-def connect(args):
-    if "AWS_ACCESS_KEY_ID" not in os.environ:
-        raise SystemExit(
-            "No AWS credentials in the environment. Run the wrapper first, e.g.\n"
-            "    source duck_with_aws_credentials.sh\n"
-            "(SSO login + aws configure export-credentials). See README.md."
-        )
+def sql_str(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def endpoint_options(endpoint):
+    """DuckDB ENDPOINT / USE_SSL / URL_STYLE options for an S3-compatible endpoint URL or host."""
+    url = urlparse(endpoint if "://" in endpoint else f"https://{endpoint}")
+    return (f", ENDPOINT {sql_str(url.netloc)}, URL_STYLE 'path', "
+            f"USE_SSL {'true' if url.scheme == 'https' else 'false'}")
+
+
+def create_secrets(con, store):
+    """The only backend-specific boundary: a DuckDB secret for the cold storage backend.
+
+    Give these credentials read-only access to QuestDB's cold storage.
+
+    - s3: DuckDB's credential_chain (env vars, e.g. from duck_with_aws_credentials.sh,
+      shared config, instance role), with the store's region and endpoint.
+    - azblob: AZURE_STORAGE_SAS_TOKEN (a read-only SAS, recommended), else
+      AZURE_STORAGE_KEY, else Microsoft Entra ID through DuckDB's credential_chain
+      (`az login`, managed identity, environment). QuestDB's endpoint is used when it
+      is not the account's public one (a private endpoint, or an emulator such as Azurite).
+    - gcs: DuckDB reads Google Cloud Storage through its S3-compatible API, with an HMAC
+      key: GCS_HMAC_KEY_ID and GCS_HMAC_SECRET. STORAGE_EMULATOR_HOST points at an
+      emulator such as fake-gcs-server, which takes no credentials.
+    - fs: none; every machine reading the catalog mounts the store at the same path.
+    """
+    if store.service == "s3":
+        if "AWS_ACCESS_KEY_ID" not in os.environ:
+            raise SystemExit(
+                "No AWS credentials in the environment. Run the wrapper first, e.g.\n"
+                "    source duck_with_aws_credentials.sh\n"
+                "(SSO login + aws configure export-credentials). See README.md."
+            )
+        con.execute("INSTALL aws; LOAD aws;")
+        opts = f", REGION {sql_str(store.get('region'))}" if store.get("region") else ""
+        if store.get("endpoint"):
+            opts += endpoint_options(store.get("endpoint"))
+        con.execute(f"CREATE SECRET cold (TYPE s3, PROVIDER credential_chain{opts});")
+    elif store.service == "azblob":
+        con.execute("INSTALL azure; LOAD azure;")
+        account = store.params["account_name"]
+        blob = store.azure_custom_endpoint() or f"https://{store.azure_account_host('blob')}"
+        sas = os.environ.get("AZURE_STORAGE_SAS_TOKEN", "").lstrip("?")
+        key = os.environ.get("AZURE_STORAGE_KEY")
+        if sas:
+            cs = f"BlobEndpoint={blob};SharedAccessSignature={sas}"
+        elif key:
+            cs = (f"DefaultEndpointsProtocol={urlparse(blob).scheme};AccountName={account};"
+                  f"AccountKey={key};BlobEndpoint={blob}")
+        else:
+            cs = None
+        if cs:
+            con.execute(f"CREATE SECRET cold (TYPE azure, CONNECTION_STRING {sql_str(cs)});")
+        else:
+            con.execute(f"CREATE SECRET cold (TYPE azure, PROVIDER credential_chain, "
+                        f"ACCOUNT_NAME {sql_str(account)});")
+    elif store.service == "gcs":
+        emulator = os.environ.get("STORAGE_EMULATOR_HOST")
+        endpoint = store.get("endpoint") or emulator
+        key_id = os.environ.get("GCS_HMAC_KEY_ID") or ("emulator" if emulator else None)
+        secret = os.environ.get("GCS_HMAC_SECRET") or ("emulator" if emulator else None)
+        if not key_id or not secret:
+            raise SystemExit("DuckDB reads Google Cloud Storage with an HMAC key: set GCS_HMAC_KEY_ID and "
+                             "GCS_HMAC_SECRET (a key of a service account with read-only access)")
+        opts = endpoint_options(endpoint) if endpoint else ""
+        con.execute(f"CREATE SECRET cold (TYPE gcs, KEY_ID {sql_str(key_id)}, SECRET {sql_str(secret)}{opts});")
+
+
+def connect(args, store):
     con = duckdb.connect()
-    con.execute("INSTALL aws; LOAD aws; INSTALL httpfs; LOAD httpfs; INSTALL ducklake; LOAD ducklake;")
-    region = f", REGION '{args.region}'" if args.region else ""
-    con.execute(f"CREATE SECRET s3sec (TYPE s3, PROVIDER credential_chain{region});")
+    con.execute("INSTALL httpfs; LOAD httpfs; INSTALL ducklake; LOAD ducklake;")
+    if store is not None:
+        if store.ignored_credentials:
+            print(f"note: ignoring {', '.join(store.ignored_credentials)} in --store; this tool reads with "
+                  "its own credentials (see create_secrets)")
+        create_secrets(con, store)
     os.makedirs(args.data_path, exist_ok=True)
     con.execute(f"ATTACH 'ducklake:{args.catalog}' AS lake (DATA_PATH '{args.data_path}');")
     protect_source_files(con)
@@ -319,7 +409,8 @@ def missing_files(con, paths):
             con.execute("SELECT num_rows FROM parquet_file_metadata(?);", [p]).fetchone()
         except duckdb.IOException as e:
             msg = str(e)
-            if "404" in msg or "NoSuchKey" in msg or "No such file" in msg:
+            if any(s in msg for s in ("404", "NoSuchKey", "No such file", "BlobNotFound", "does not exist",
+                                      "No files found that match")):
                 gone.append(p)
             else:
                 raise
@@ -420,14 +511,18 @@ def main():
             if os.path.exists(f):
                 os.remove(f)
 
-    if args.root is not None and args.table is not None:
+    store = args.cold_store
+    base = store.root_uri(azure_scheme="az") if store is not None else None
+    if base and base.startswith("file://"):
+        base = base[len("file://"):]  # DuckLake records local files as plain paths; match them
+    if args.prefix is None and args.table is not None:
         partitions = fetch_cold_partitions(args.questdb, args.table)
         print(f"QuestDB table {args.table}: {summarize(partitions)}")
-        wanted = current_files(partitions, root_uri(args.bucket, args.root))
+        wanted = current_files(partitions, base)
         if not wanted and not args.allow_empty:
             raise SystemExit("QuestDB reports no registrable cold partitions for this table; refusing "
                              "to sync (check --table, or pass --allow-empty to empty the DuckLake table).")
-    con = connect(args)
+    con = connect(args, store)
 
     failures = 0
     if args.reconcile or args.all_tables:
@@ -443,7 +538,7 @@ def main():
                 if not parts:
                     continue
                 print(f"\nQuestDB table {table}: {summarize(parts)}")
-                files = current_files(parts, root_uri(args.bucket, args.root))
+                files = current_files(parts, base)
                 if not files and not args.allow_empty:
                     print("no registrable files yet; skipped")
                     continue
@@ -454,10 +549,9 @@ def main():
         raise SystemExit(1 if failures else 0)
 
     if args.prefix is not None:
-        prefix_uri = f"s3://{args.bucket}/{args.prefix.strip('/')}"
-        wanted = listed_files([r[0] for r in con.execute(
-            f"SELECT file FROM glob('{prefix_uri}/**/*.parquet') ORDER BY file;").fetchall()])
-        print(f"{prefix_uri}/: {len(wanted)} parquet files")
+        wanted = listed_files([f for (f,) in con.execute(
+            f"SELECT file FROM glob({sql_str(base + '**/*.parquet')}) ORDER BY file;").fetchall()])
+        print(f"{base}: {len(wanted)} parquet files")
         if not wanted and not args.allow_empty:
             raise SystemExit("No parquet files under the prefix; refusing to sync (check --prefix, or pass "
                              "--allow-empty to empty the DuckLake table).")

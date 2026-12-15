@@ -6,11 +6,13 @@
 > recommended workflow, see the QuestDB guide:
 > https://questdb.com/docs/tutorials/questdb-to-iceberg/
 
-Register QuestDB's S3 cold-storage Parquet as an [Apache Iceberg](https://iceberg.apache.org/)
+Register QuestDB's cold-storage Parquet as an [Apache Iceberg](https://iceberg.apache.org/)
 table **without copying or rewriting any data** (zero-copy). Iceberg metadata is
 written to point at the Parquet files QuestDB already exported, so the same data
 becomes queryable across the Iceberg ecosystem (Spark, Trino, Athena, DuckDB,
-PyIceberg, …) while it stays exactly where QuestDB put it.
+PyIceberg, …) while it stays exactly where QuestDB put it: Amazon S3, Azure Blob
+Storage, Google Cloud Storage or a filesystem such as an NFS mount (see
+[Storage backends](#storage-backends)).
 
 The table is partitioned by `hour(timestamp)`, and each re-run syncs it with
 QuestDB: new partitions are added, dropped ones removed, and partitions QuestDB
@@ -18,7 +20,7 @@ rewrote (for example after compacting late rows) are swapped to their new object
 in the same commit. With `--all-tables`, one scheduled command keeps every QuestDB
 table with cold partitions in sync, following table renames and, on request,
 drops. The files to register come from QuestDB's
-`table_cold_partitions()` over QWP rather than from an S3 listing, because from
+`table_cold_partitions()` over QWP rather than from listing the bucket, because from
 QuestDB Enterprise 5.0 every version of a partition has its own object key; both
 the new keys and the Hive-style keys of older partitions are supported.
 
@@ -55,30 +57,38 @@ What deletes QuestDB's files:
 
 How to protect them, strongest first:
 
-1. **Read-only credentials on the QuestDB bucket for everything except QuestDB.**
+1. **Read-only access to QuestDB's cold storage for everything except QuestDB.**
    Give every engine, catalog service and maintenance job that touches these tables
-   only `s3:GetObject` and `s3:ListBucket` on the cold storage root, and no
-   `s3:PutObject` or `s3:DeleteObject`. Better still, a bucket policy that denies
-   deletes under the root to every principal except QuestDB's. This is the only
-   protection that also covers tools and people that do not go through these
-   scripts.
+   read and list access to the cold storage root, and nothing that writes or
+   deletes. Better still, deny deletes under the root to every principal except
+   QuestDB's. This is the only protection that also covers tools and people that do
+   not go through these scripts. Per backend:
+   - S3: `s3:GetObject` and `s3:ListBucket` only, no `s3:PutObject` or
+     `s3:DeleteObject`; a bucket policy can deny deletes to everyone else.
+   - Azure Blob Storage: a SAS with read and list permissions only, or the
+     *Storage Blob Data Reader* role.
+   - Google Cloud Storage: the *Storage Object Viewer* role (`roles/storage.objectViewer`).
+   - Filesystem (NFS): mount the share read-only (`ro`) on every machine except
+     QuestDB's.
 2. **`gc.enabled=false` on every Iceberg table.** Both Iceberg tools set it when they
    create a table and on every sync. With it, Iceberg refuses to expire snapshots:
    `Cannot expire snapshots: GC is disabled (deleting files may corrupt other tables)`
    (verified with Iceberg 1.11). Do not remove it, and check that any other engine
    or managed service you use honours it.
 3. **Never purge.** Drop these Iceberg tables without purge (the tools' `--rebuild`
-   never purges), and never run orphan file removal against the QuestDB bucket.
-4. **Keep the Iceberg warehouse in a separate bucket.** Iceberg metadata and any
-   maintenance on it then stay away from QuestDB's objects. The tools require
-   `--warehouse` and never default it to the data bucket.
+   never purges), and never run orphan file removal against QuestDB's cold storage.
+4. **Keep the Iceberg warehouse out of QuestDB's cold storage**, ideally in a
+   separate bucket or container. Iceberg metadata and any maintenance on it then
+   stay away from QuestDB's objects. The tools require `--warehouse` and never
+   default it to the cold storage location.
 5. **DuckLake: no maintenance on these catalogs.** The register script sets
    `auto_compact=false` (blocks rewrites, verified) and `data_inlining_row_limit=0`,
    but nothing in DuckLake blocks expiry and cleanup, so never run
    `ducklake_expire_snapshots`, `ducklake_cleanup_old_files` or `CHECKPOINT` on them.
-6. **Enable object versioning on the bucket** and keep QuestDB's own backups, as the
-   QuestDB cold storage documentation recommends. They make a mistaken delete
-   recoverable; they do not prevent it.
+6. **Enable object versioning** (S3 versioning, Azure blob versioning or soft
+   delete, GCS object versioning, filesystem snapshots) and keep QuestDB's own
+   backups, as the QuestDB cold storage documentation recommends. They make a
+   mistaken delete recoverable; they do not prevent it.
 
 ## Supported QuestDB versions
 
@@ -94,6 +104,58 @@ and against a 4.2.1 database upgraded to 5.0 with late rows enabled:
 The state names differ between the two (`active` in 5.0, `live`/`sealed` in 4.x),
 and both are handled. An unrecognised state stops the run without changing anything.
 
+## Storage backends
+
+QuestDB Enterprise keeps cold storage on Amazon S3, Azure Blob Storage, Google Cloud
+Storage or a filesystem (usually an NFS mount), and the tools support all four. Pass
+QuestDB's own `cold.storage.object.store` value with `--store`, or set it in
+`QDB_COLD_STORE`, which keeps it out of shell history:
+
+```bash
+export QDB_COLD_STORE='azblob::endpoint=https://acct.blob.core.windows.net;container=data;root=cold;account_name=acct;'
+```
+
+The tools take the location from it (bucket or container, `root`, `region`,
+`endpoint`) and **ignore any credentials in it**, such as `account_key`,
+`secret_access_key` or `credential`: they read with credentials of their own, which
+should be read-only (see [Protecting QuestDB's files from deletion](#protecting-questdbs-files-from-deletion)).
+For S3, the older `--bucket`/`--root`/`--region` flags still work.
+
+| QuestDB store | Registered as | Tool credentials |
+|---|---|---|
+| `s3::bucket=B;root=R;region=REGION;` | `s3://B/R/...` | AWS default chain (`--profile`, SSO, env vars, instance role) |
+| `azblob::endpoint=E;container=C;root=R;account_name=A;` | Iceberg: `abfss://C@A.dfs.core.windows.net/R/...`; DuckLake: `az://C/R/...` | `AZURE_STORAGE_SAS_TOKEN` (a read-only SAS, recommended), else `AZURE_STORAGE_KEY`, else Microsoft Entra ID (`az login`, managed identity) |
+| `gcs::bucket=B;root=R;` | `gs://B/R/...` | Iceberg: Application Default Credentials; DuckLake: an HMAC key in `GCS_HMAC_KEY_ID`/`GCS_HMAC_SECRET` |
+| `fs::root=/mnt/cold;atomic_write_dir=...;` | Iceberg: `file:///mnt/cold/...`; DuckLake: `/mnt/cold/...` | none |
+
+Every reader of the catalog needs access to the same location, so for a filesystem
+store **every machine must mount the share at the same path**: the catalog records
+absolute paths. An `endpoint=` other than the public one (an
+S3-compatible store, an Azure private endpoint) is honoured by all tools.
+
+Tested end to end on S3, and on Azure Blob Storage, Google Cloud Storage and a local
+filesystem through QuestDB Enterprise 5.0 configured against
+[Azurite](https://github.com/Azure/Azurite) and
+[fake-gcs-server](https://github.com/fsouza/fake-gcs-server) emulators: register, a
+partition moved by late-row compaction, a dropped partition, a sync after QuestDB's
+garbage collection, rename and drop, for all three tools. The emulator runs cover
+SAS-token and account-key access; Entra ID and Application Default Credentials use
+the cloud SDKs' standard chains and were not exercised. `STORAGE_EMULATOR_HOST`
+points the tools at a GCS emulator.
+
+## Array columns
+
+QuestDB writes array columns (`DOUBLE[]`, `DOUBLE[][]`) to cold storage in its own
+binary layout by default, so Iceberg and DuckLake see them as `binary`, not as
+arrays. On QuestDB Enterprise 4.x, setting
+`cairo.partition.encoder.parquet.raw.array.encoding.enabled=false` makes partitions
+uploaded afterwards use Parquet lists, which register as `list<list<double>>`. On
+5.0 that setting only reaches some partitions, so leave it at its default there.
+
+Either way, a table can end up with some partitions in one encoding and some in
+the other. The tools check every file before registering it and stop, changing
+nothing, if a column's type differs from the table's.
+
 ## Choosing a version
 
 There are two implementations, Python and Java. They do the same zero-copy
@@ -104,8 +166,9 @@ registration; the difference is data-type fidelity:
   Iceberg added nanoseconds in format-version 3, and only the Java reference
   implementation can currently *write* v3 — PyIceberg cannot, so the Python
   *registration* tool downcasts ns to microseconds.
-- UUIDs are native in **Java** (Iceberg `uuid`); the Python registration tool
-  records them as `fixed[16]`.
+- UUIDs are native Iceberg `uuid` in **Java**, and in **Python** with a recent
+  pyarrow (verified with 26.0.1); older pyarrow releases make the Python tool
+  record them as `fixed[16]`.
 
 **Reading is not limited the same way.** PyIceberg's v3 gap is write-only: it
 *reads* a Java-created v3 table with full fidelity — `timestamp_ns` comes back as
@@ -118,7 +181,7 @@ exactly that against any catalog, registering nothing.
 
 - **Python** — see [`python/`](python/) ([python/README.md](python/README.md))
   for setup, usage, and the QuestDB ↔ PyIceberg compatibility notes. Downcasts
-  nanosecond timestamps to microseconds and registers UUIDs as `fixed[16]`. The
+  nanosecond timestamps to microseconds. The
   catalog is pluggable (SQLite by default, or REST/Glue/Hive) via
   `--catalog-type`/`--catalog-prop`, and there's a read-only
   [`iceberg_reader.py`](python/iceberg_reader.py) (`--list` / `--table` /

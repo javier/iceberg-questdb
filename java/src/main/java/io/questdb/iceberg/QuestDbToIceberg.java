@@ -95,16 +95,75 @@ public final class QuestDbToIceberg {
 
   private static final long MICROS_PER_HOUR = 3_600_000_000L;
 
-  // ---- the only AWS-specific boundary: credentials come from the default SDK chain ----
-  // Auth is resolved by the AWS SDK default provider chain (env vars, shared config, SSO,
-  // instance/role). With --profile we set the AWS profile system property so the chain (incl.
-  // SSO) uses it; run `aws sso login --profile <p>` first. Swap this if you authenticate
-  // differently (e.g. build an explicit AwsCredentialsProvider and pass it to S3FileIO via the
-  // `client.credentials-provider` property).
+  // ---- storage credentials: the only backend-specific boundary ----
+  // S3: the AWS SDK default provider chain (env vars, shared config, SSO, instance/role); with
+  // --profile we set the AWS profile system property so the chain (incl. SSO) uses it; run `aws sso
+  // login --profile <p>` first. Swap this if you authenticate differently (e.g. build an explicit
+  // AwsCredentialsProvider and pass it to S3FileIO via the `client.credentials-provider` property).
   static void applyProfile(String profile) {
     if (profile != null && !profile.isEmpty()) {
       System.setProperty("aws.profile", profile);
     }
+  }
+
+  /**
+   * FileIO properties for QuestDB's cold storage, plus an S3 warehouse. Give these credentials
+   * read-only access to the cold storage.
+   *
+   * <ul>
+   *   <li>S3: the AWS default chain (see {@link #applyProfile}); the store's region and endpoint.
+   *   <li>GCS: Application Default Credentials. The store's endpoint is honoured;
+   *       STORAGE_EMULATOR_HOST (the Google client libraries' emulator variable) points at an
+   *       emulator such as fake-gcs-server, without credentials.
+   *   <li>Azure: AZURE_STORAGE_SAS_TOKEN (a read-only SAS, recommended), else AZURE_STORAGE_KEY,
+   *       else Microsoft Entra ID through DefaultAzureCredential. QuestDB's endpoint is used when it
+   *       is not the account's public one (a private endpoint, or an emulator such as Azurite).
+   *   <li>fs: none; every machine running the tool or a reader mounts the store at the same path.
+   * </ul>
+   */
+  static Map<String, String> storageProperties(Args a, ColdStore store) {
+    Map<String, String> p = new HashMap<>();
+    boolean s3Store = store != null && store.service.equals("s3");
+    if (s3Store || a.warehouse.startsWith("s3://") || a.warehouse.startsWith("s3a://")) {
+      String region = s3Store && store.get("region") != null ? store.get("region") : a.region;
+      if (region == null) {
+        Args.fail("S3 needs a region: region= in --store, or --region");
+      }
+      p.put("client.region", region);
+      p.put("s3.region", region);
+      if (s3Store && store.get("endpoint") != null) {
+        p.put("s3.endpoint", store.get("endpoint"));
+        p.put("s3.path-style-access", "true");
+      }
+    }
+    if (store != null && store.service.equals("gcs")) {
+      String emulator = System.getenv("STORAGE_EMULATOR_HOST");
+      String endpoint = store.get("endpoint") != null ? store.get("endpoint") : emulator;
+      if (endpoint != null) {
+        p.put("gcs.service.host", endpoint.contains("://") ? endpoint : "http://" + endpoint);
+      }
+      if (emulator != null) {
+        p.put("gcs.no-auth", "true");
+      }
+    }
+    if (store != null && store.service.equals("azblob")) {
+      String sas = System.getenv("AZURE_STORAGE_SAS_TOKEN");
+      String key = System.getenv("AZURE_STORAGE_KEY");
+      String endpoint = store.azureCustomEndpoint();
+      for (String host : List.of(store.azureAccountHost("dfs"), store.azureAccountHost("blob"))) {
+        if (endpoint != null) {
+          p.put("adls.connection-string." + host, endpoint);
+        }
+        if (sas != null && !sas.isEmpty()) {
+          p.put("adls.sas-token." + host, sas.replaceFirst("^\\?", ""));
+        }
+      }
+      if ((sas == null || sas.isEmpty()) && key != null && !key.isEmpty()) {
+        p.put("adls.auth.shared-key.account.name", store.params.get("account_name"));
+        p.put("adls.auth.shared-key.account.key", key);
+      }
+    }
+    return p;
   }
 
   // Table properties that tie an Iceberg table to its QuestDB table, so --reconcile can follow a
@@ -123,19 +182,22 @@ public final class QuestDbToIceberg {
   public static void main(String[] argv) throws Exception {
     Args a = Args.parse(argv);
     applyProfile(a.profile);
+    ColdStore store = a.store;
+    if (store != null && !store.ignoredCredentials().isEmpty()) {
+      System.out.println("note: ignoring " + String.join(", ", store.ignoredCredentials())
+          + " in --store; this tool reads with its own credentials (see storageProperties)");
+    }
+    Map<String, String> storage = storageProperties(a, store);
 
-    // FileIO for footer reads / metrics (S3FileIO honours the same AWS chain)
-    Map<String, String> ioProps = new HashMap<>();
-    ioProps.put("s3.region", a.region);
-    org.apache.iceberg.aws.s3.S3FileIO io = new org.apache.iceberg.aws.s3.S3FileIO();
-    io.initialize(ioProps);
+    // FileIO for footer reads, metrics and listing: per URI scheme, the same one the catalog uses
+    StoreFileIO io = new StoreFileIO();
+    io.initialize(storage);
 
     // catalog: local JDBC (SQLite) backend, metadata in the warehouse
-    Map<String, String> catProps = new HashMap<>();
+    Map<String, String> catProps = new HashMap<>(storage);
     catProps.put(CatalogProperties.URI, jdbcUri(a.catalogDb));
     catProps.put(CatalogProperties.WAREHOUSE_LOCATION, a.warehouse);
-    catProps.put(CatalogProperties.FILE_IO_IMPL, "org.apache.iceberg.aws.s3.S3FileIO");
-    catProps.put("s3.region", a.region);
+    catProps.put(CatalogProperties.FILE_IO_IMPL, StoreFileIO.class.getName());
     JdbcCatalog catalog = new JdbcCatalog();
     catalog.initialize("iceberg", catProps);
     if (catalog instanceof SupportsNamespaces sn) {
@@ -162,8 +224,7 @@ public final class QuestDbToIceberg {
             continue;
           }
           System.out.println("\n===== QuestDB table " + t + ": " + ColdPartitions.summarize(partitions) + " =====");
-          Map<String, ColdPartition> wanted =
-              ColdPartitions.currentFiles(partitions, ColdPartitions.rootUri(a.bucket, a.root));
+          Map<String, ColdPartition> wanted = ColdPartitions.currentFiles(partitions, store.rootUri());
           if (wanted.isEmpty() && !a.allowEmpty) {
             System.out.println("no registrable files yet; skipped");
             continue;
@@ -180,15 +241,14 @@ public final class QuestDbToIceberg {
     // a single table: QuestDB's current objects, or a listing of --prefix
     Map<String, ColdPartition> wanted;
     String tableDir = null;
-    if (a.root != null) {
+    if (a.prefix == null) {
       List<ColdPartition> partitions = ColdPartitions.fetch(a.questdb, a.table);
       System.out.println("QuestDB table " + a.table + ": " + ColdPartitions.summarize(partitions));
-      wanted = ColdPartitions.currentFiles(partitions, ColdPartitions.rootUri(a.bucket, a.root));
+      wanted = ColdPartitions.currentFiles(partitions, store.rootUri());
       tableDir = ColdPartitions.tableDirOf(partitions);
     } else {
-      wanted = ColdPartitions.listedFiles(listParquet(a.bucket, a.prefix, a.region));
-      System.out.println("s3://" + a.bucket + "/" + a.prefix.replaceAll("^/+|/+$", "") + "/: "
-          + wanted.size() + " parquet files");
+      wanted = ColdPartitions.listedFiles(listParquet(io, store.rootUri()));
+      System.out.println(store.rootUri() + ": " + wanted.size() + " parquet files");
     }
     if (wanted.isEmpty() && !a.allowEmpty) {
       System.err.println("No registrable files for this table; refusing to sync "
@@ -222,7 +282,7 @@ public final class QuestDbToIceberg {
       Map<String, ColdPartition> wanted, String tableDir) throws IOException {
     TableIdentifier id = TableIdentifier.of(Namespace.of(a.namespace), tableName);
     if (a.rebuild && !a.dryRun && catalog.tableExists(id)) {
-      System.out.println("--rebuild: dropping existing Iceberg table (S3 data left intact)");
+      System.out.println("--rebuild: dropping existing Iceberg table (data files left intact)");
       catalog.dropTable(id, false); // drop, not purge
     }
 
@@ -284,6 +344,8 @@ public final class QuestDbToIceberg {
     String sample = toAdd.isEmpty() ? new TreeSet<>(wanted.keySet()).first() : toAdd.get(0);
     MessageType parquetSchema = readParquetSchema(io, sample);
     boolean sourceHasNs = hasNanoTimestamp(parquetSchema);
+    refuseTypeMismatches(io, toAdd, table != null ? table.schema() : buildSchema(parquetSchema, a.mode),
+        a.mode);
 
     Table target = table;
     if (target == null) {
@@ -318,6 +380,53 @@ public final class QuestDbToIceberg {
     System.out.println("committed: added " + toAdd.size() + ", removed " + toRemove.size());
     target.refresh();
     return target;
+  }
+
+  /**
+   * Stop before registering a file whose column types differ from the table's. Iceberg binds a file's
+   * columns by name here and would accept, say, a Parquet LIST under a binary column, leaving a
+   * partition no engine can read. QuestDB can write one table's partitions in different encodings:
+   * array columns as its raw binary layout or as Parquet LIST, depending on the server version, its
+   * cairo.partition.encoder.parquet.raw.array.encoding.enabled setting and the code path that
+   * wrote each partition. Columns present on one side only are left to Iceberg.
+   */
+  static void refuseTypeMismatches(FileIO io, List<String> paths, Schema reference, TsMode mode)
+      throws IOException {
+    List<String> problems = new ArrayList<>();
+    for (String path : paths) {
+      Schema fileSchema = buildSchema(readParquetSchema(io, path), mode);
+      for (Types.NestedField f : fileSchema.columns()) {
+        Types.NestedField t = reference.findField(f.name());
+        if (t != null && !typeSignature(t.type()).equals(typeSignature(f.type()))) {
+          problems.add(path + ": column " + f.name() + " is " + typeSignature(f.type()) + ", the table has "
+              + typeSignature(t.type()));
+        }
+      }
+    }
+    if (!problems.isEmpty()) {
+      throw new IllegalStateException("files whose column types differ from the table; nothing was "
+          + "committed:\n  " + String.join("\n  ", problems) + "\nQuestDB wrote these partitions in "
+          + "different encodings (arrays as raw binary or as Parquet LIST); see the README on arrays.");
+    }
+  }
+
+  /** A type's structure without field IDs, e.g. list<list<double>>. */
+  static String typeSignature(org.apache.iceberg.types.Type type) {
+    if (type.isPrimitiveType()) {
+      return type.toString();
+    }
+    if (type.isListType()) {
+      return "list<" + typeSignature(type.asListType().elementType()) + ">";
+    }
+    if (type.isMapType()) {
+      return "map<" + typeSignature(type.asMapType().keyType()) + ", "
+          + typeSignature(type.asMapType().valueType()) + ">";
+    }
+    List<String> fields = new ArrayList<>();
+    for (Types.NestedField f : type.asStructType().fields()) {
+      fields.add(f.name() + ": " + typeSignature(f.type()));
+    }
+    return "struct<" + String.join(", ", fields) + ">";
   }
 
   /**
@@ -528,23 +637,13 @@ public final class QuestDbToIceberg {
     return false;
   }
 
-  /** Every .parquet object under s3://bucket/prefix (the --prefix source). */
-  static List<String> listParquet(String bucket, String prefix, String region) {
+  /** Every .parquet object under baseUri (the --prefix source), through the FileIO of its scheme. */
+  static List<String> listParquet(StoreFileIO io, String baseUri) {
     List<String> out = new ArrayList<>();
-    String p = prefix.replaceAll("^/+|/+$", "") + "/";
-    try (software.amazon.awssdk.services.s3.S3Client s3 = software.amazon.awssdk.services.s3.S3Client.builder()
-        .region(software.amazon.awssdk.regions.Region.of(region)).build()) {
-      String token = null;
-      do {
-        var resp = s3.listObjectsV2(software.amazon.awssdk.services.s3.model.ListObjectsV2Request.builder()
-            .bucket(bucket).prefix(p).continuationToken(token).build());
-        for (var o : resp.contents()) {
-          if (o.key().endsWith(".parquet")) {
-            out.add("s3://" + bucket + "/" + o.key());
-          }
-        }
-        token = Boolean.TRUE.equals(resp.isTruncated()) ? resp.nextContinuationToken() : null;
-      } while (token != null);
+    for (org.apache.iceberg.io.FileInfo f : io.listPrefix(baseUri)) {
+      if (f.location().endsWith(".parquet")) {
+        out.add(f.location());
+      }
     }
     java.util.Collections.sort(out);
     return out;
@@ -703,6 +802,8 @@ public final class QuestDbToIceberg {
 
   static final class Args {
     String questdb = System.getenv("QDB_CLIENT_CONF");
+    String storeConf = System.getenv("QDB_COLD_STORE");
+    ColdStore store;
     String table;
     String bucket;
     String root;
@@ -728,6 +829,7 @@ public final class QuestDbToIceberg {
         String k = argv[i];
         switch (k) {
           case "--questdb" -> a.questdb = argv[++i];
+          case "--store" -> a.storeConf = argv[++i];
           case "--table" -> a.table = argv[++i];
           case "--bucket" -> a.bucket = argv[++i];
           case "--root" -> a.root = argv[++i];
@@ -752,17 +854,43 @@ public final class QuestDbToIceberg {
           }
         }
       }
-      require(a.region, "--region");
       require(a.warehouse, "--warehouse");
+      boolean hasStore = a.storeConf != null && !a.storeConf.isBlank();
+      if (hasStore && a.bucket != null) {
+        fail("pass either --store or the S3 shorthand --bucket/--root, not both");
+      }
+      if (hasStore && a.root != null) {
+        fail("--root is part of --store (its root= setting); use --prefix for another location");
+      }
+      if (a.root != null && a.prefix != null) {
+        fail("pass --root (QuestDB source) or --prefix (listing), not both");
+      }
+      try {
+        if (hasStore) {
+          a.store = ColdStore.parse(a.storeConf);
+        } else if (a.bucket != null) {
+          if (a.root == null && a.prefix == null) {
+            fail("with --bucket, pass --root (QuestDB source) or --prefix (listing)");
+          }
+          Map<String, String> p = new LinkedHashMap<>();
+          p.put("bucket", a.bucket);
+          p.put("root", a.root == null ? "" : a.root);
+          p.put("region", a.region == null ? "" : a.region);
+          a.store = new ColdStore("s3", p);
+        }
+        if (a.store != null && a.prefix != null) {
+          a.store = a.store.withRoot(a.prefix);
+        }
+      } catch (IllegalArgumentException e) {
+        fail(e.getMessage());
+      }
       boolean syncing = a.table != null || a.allTables || a.prefix != null;
       if (a.reconcile && !syncing) {
         require(a.questdb, "--questdb (or the QDB_CLIENT_CONF environment variable)");
         return a;
       }
-      require(a.bucket, "--bucket");
-      if ((a.root == null) == (a.prefix == null)) {
-        fail("pass exactly one source: --root (QuestDB Enterprise cold storage, via "
-            + "table_cold_partitions()) or --prefix (Parquet you copied yourself)");
+      if (a.store == null) {
+        fail("to sync, pass --store (or set QDB_COLD_STORE), or the S3 shorthand --bucket and --root");
       }
       if (a.allTables && a.table != null) {
         fail("pass --table or --all-tables, not both");
@@ -777,7 +905,7 @@ public final class QuestDbToIceberg {
       } else {
         require(a.questdb, "--questdb (or the QDB_CLIENT_CONF environment variable)");
         if (a.table == null && !a.allTables) {
-          fail("with --root, pass --table or --all-tables");
+          fail("with the QuestDB source, pass --table or --all-tables");
         }
       }
       if (a.allTables && a.rebuild) {
@@ -786,7 +914,7 @@ public final class QuestDbToIceberg {
       return a;
     }
 
-    private static void fail(String message) {
+    static void fail(String message) {
       System.err.println(message);
       System.exit(2);
     }

@@ -9,27 +9,28 @@
 > **The registered Parquet is the only copy of QuestDB's cold data.** Iceberg
 > snapshot expiry, `dropTable(id, true)` / `DROP TABLE ... PURGE` and orphan file
 > removal can delete it. This tool sets `gc.enabled=false` on every table it
-> manages, but the real protection is read-only S3 credentials on the QuestDB
-> bucket for everything except QuestDB. Read
+> manages, but the real protection is read-only access to QuestDB's cold storage
+> for everything except QuestDB. Read
 > [Protecting QuestDB's files from deletion](../README.md#protecting-questdbs-files-from-deletion)
 > before running any maintenance on these tables.
 
-Java port of the Python cookbook. Same job: register QuestDB's S3 cold-storage
-Parquet as an Iceberg table **without copying or rewriting any data**, partitioned
-by `hour(timestamp)`, and keep it in sync on re-run. The only writes are Iceberg
-metadata (manifests / metadata JSON) to the warehouse bucket; the Parquet files in
-cold storage are only ever read.
+Java port of the Python cookbook. Same job: register QuestDB's cold-storage Parquet
+(on Amazon S3, Azure Blob Storage, Google Cloud Storage or an NFS mount) as an
+Iceberg table **without copying or rewriting any data**, partitioned by
+`hour(timestamp)`, and keep it in sync on re-run. The only writes are Iceberg
+metadata (manifests / metadata JSON) to the warehouse; the Parquet files in cold
+storage are only ever read.
 
 Like the Python tool, it takes the files to register from QuestDB's
-`table_cold_partitions()` over QWP, not from an S3 listing, because QuestDB
+`table_cold_partitions()` over QWP, not from listing the bucket, because QuestDB
 Enterprise 5.0 gives every version of a partition its own key and moves partitions
 to new keys over time. See
-[Why the files come from QuestDB](../python/README.md#why-the-files-come-from-questdb-not-from-an-s3-listing)
+[Why the files come from QuestDB](../python/README.md#why-the-files-come-from-questdb-not-from-listing-the-bucket)
 in the Python README for the layout, the states, and the sync cadence.
 
-The reason to reach for Java is **native nanosecond timestamps and native UUIDs** -
-the two types PyIceberg cannot keep today (it downcasts ns→µs and falls back to
-`fixed[16]`). Java is the Iceberg reference implementation and handles both.
+The reason to reach for Java is **native nanosecond timestamps**, which PyIceberg
+cannot write today (it downcasts ns→µs), and native UUIDs whatever the pyarrow
+version. Java is the Iceberg reference implementation and handles both.
 
 ## Requirements
 
@@ -39,7 +40,8 @@ the two types PyIceberg cannot keep today (it downcasts ns→µs and falls back 
   [Supported QuestDB versions](../README.md#supported-questdb-versions)), reachable
   over QWP (the WebSocket protocol on the HTTP port, 9000 by default), with a user or
   token that can see the table
-- AWS credentials that can read the data bucket and write the warehouse bucket
+- Read access to QuestDB's cold storage and write access to the warehouse (see
+  **Storage authentication** below)
 
 ## Build
 
@@ -52,30 +54,34 @@ mvn -f java/pom.xml package -DskipTests
 
 ```bash
 export QDB_CLIENT_CONF='wss::addr=YOUR_QUESTDB_HOST:9000;token=YOUR_TOKEN;'
+# QuestDB's own cold.storage.object.store value; see Storage backends in the main README
+export QDB_COLD_STORE='s3::bucket=YOUR_DATA_BUCKET;root=YOUR_COLD_STORAGE_ROOT;region=YOUR_REGION;'
 
 # sync every QuestDB table that has cold partitions (the command to schedule)
 java -jar java/target/questdb-to-iceberg.jar --all-tables \
-  --bucket    YOUR_DATA_BUCKET \
-  --root      YOUR_COLD_STORAGE_ROOT \
-  --region    YOUR_REGION \
-  --warehouse s3://YOUR_ICEBERG_BUCKET/warehouse \
-  --timestamp-mode v3
+  --warehouse s3://YOUR_ICEBERG_BUCKET/warehouse --timestamp-mode v3
 
 # or one table
-java -jar java/target/questdb-to-iceberg.jar --table YOUR_TABLE \
+java -jar java/target/questdb-to-iceberg.jar --table YOUR_TABLE --warehouse ... --timestamp-mode v3
+
+# the S3 shorthand instead of --store / QDB_COLD_STORE
+java -jar java/target/questdb-to-iceberg.jar --all-tables \
   --bucket ... --root ... --region ... --warehouse ... --timestamp-mode v3
 ```
 
-Flags mirror the Python tool: `--bucket`, `--root`, `--region`, `--warehouse`
-(required; `--bucket`/`--root` are the `bucket=`/`root=` of QuestDB's
-`cold.storage.object.store`), `--table` or `--all-tables`, `--questdb` (defaults
-to `$QDB_CLIENT_CONF`), `--reconcile`, `--drop-missing`, plus `--namespace`
-(default `questdb`), `--catalog-db` (default `iceberg_catalog.db`, a local SQLite
-file; accepts a full `jdbc:` URI too), `--ts-col` (default `timestamp`),
-`--profile`, `--sample-rows`, `--dry-run`, `--allow-empty`, `--rebuild`, and the
-Java-only `--timestamp-mode` (`v2` default, or `v3`). The warehouse must be an
-`s3://` location. `--prefix PREFIX` replaces `--root` for Parquet you copied
-yourself; see the note in the [Python README](../python/README.md#usage).
+Flags mirror the Python tool: `--store` (or `$QDB_COLD_STORE`, or the S3 shorthand
+`--bucket`/`--root`/`--region`; credentials in the store string are ignored),
+`--warehouse` (required, any `s3://`, `gs://`, `abfss://` or `file://` location),
+`--table` or `--all-tables`, `--questdb` (defaults to `$QDB_CLIENT_CONF`),
+`--reconcile`, `--drop-missing`, plus `--namespace` (default `questdb`),
+`--catalog-db` (default `iceberg_catalog.db`, a local SQLite file; accepts a full
+`jdbc:` URI too), `--ts-col` (default `timestamp`), `--profile`, `--sample-rows`,
+`--dry-run`, `--allow-empty`, `--rebuild`, and the Java-only `--timestamp-mode`
+(`v2` default, or `v3`). `--prefix PREFIX` lists Parquet you copied yourself instead
+of asking QuestDB; see the note in the [Python README](../python/README.md#usage).
+On Azure it lists through the Data Lake API, so it needs a storage account with a
+hierarchical namespace (the Azurite emulator has no such API); the Python and
+DuckLake tools list through the Blob API.
 
 The Iceberg table is `<namespace>.<table>`.
 
@@ -96,8 +102,12 @@ Every run is a full sync against QuestDB: it adds the files QuestDB now serves a
 removes the ones it no longer serves (a partition that moved to a new object after
 a re-upload or a compaction of late rows, or one that was dropped or expired), in
 **one `OverwriteFiles` snapshot** that names the exact data files. Removing a file
-only edits Iceberg metadata; it never deletes an S3 object and never rewrites
-data. `--dry-run` prints the plan without committing.
+only edits Iceberg metadata; it never deletes an object and never rewrites data.
+Before committing, every file to add is checked against the table's column types,
+and a mismatch (for example an array column that is Parquet LIST in one partition
+and QuestDB binary in another, see [Array columns](../README.md#array-columns))
+stops the run with nothing committed. `--dry-run` prints the plan without
+committing.
 
 Run it more often than QuestDB's `cold.storage.gc.partition.grace.period` (30
 minutes by default): once QuestDB deletes an object that Iceberg still references,
@@ -120,15 +130,31 @@ registered like any other; once QuestDB rewrites one (for example after compacti
 late rows), it moves to a new key and the sync swaps it.
 
 **`--rebuild`** drops the catalog table and re-registers every current file from
-scratch; use it for a clean slate or a schema change. It never deletes S3 data.
+scratch; use it for a clean slate or a schema change. It never deletes data files.
 
-## AWS authentication
+## Storage authentication
 
-Credentials come from the AWS SDK v2 **default provider chain** (env vars, shared
-config, SSO, instance/role). `--profile NAME` sets the AWS profile so the chain
-(including SSO) uses it; run `aws sso login --profile NAME` first. To authenticate
-differently, change `applyProfile`/the S3 client setup - that is the only
-AWS-specific boundary, mirroring the Python `get_aws_credentials`.
+The tool never uses credentials from `--store`; it reads QuestDB's cold storage with
+its own, which should be read-only. All of it is in `storageProperties`, the one
+backend-specific boundary, mirroring the Python tool:
+
+- **S3** (and an S3 warehouse): the AWS SDK v2 **default provider chain** (env vars,
+  shared config, SSO, instance/role). `--profile NAME` sets the AWS profile so the
+  chain (including SSO) uses it; run `aws sso login --profile NAME` first. The
+  store's `region=` and `endpoint=` are passed on.
+- **Azure Blob Storage**: `AZURE_STORAGE_SAS_TOKEN` (a SAS with read and list
+  permissions only, recommended), else `AZURE_STORAGE_KEY`, else Microsoft Entra ID
+  through `DefaultAzureCredential`. QuestDB's `endpoint=` is used when it is not the
+  account's public one.
+- **Google Cloud Storage**: Application Default Credentials. `STORAGE_EMULATOR_HOST`
+  points it at an emulator without credentials.
+- **Filesystem** (NFS): none. Every machine that reads the catalog must mount the
+  share at the same path.
+
+Iceberg's `ResolvingFileIO` picks S3FileIO, ADLSFileIO or GCSFileIO from each
+location's scheme. Local `file://` paths are served by the tool's own `StoreFileIO`
+with Iceberg's plain local files: Iceberg's Hadoop-based FileIO fails on JDK 24 and
+later (`getSubject is not supported`).
 
 ## Timestamp mode: v2 vs v3
 
@@ -200,6 +226,7 @@ change the catalog setup to REST/Glue, without touching the warehouse layout.
   from QuestDB's partition start (object keys no longer carry date segments) and is
   checked against the file's own timestamp bounds, so a table partitioned by DAY or
   coarser stops the run instead of being registered under the wrong hour.
-- The shaded jar bundles Hadoop + the AWS SDK (it is large, ~150 MB) because
-  parquet-hadoop's footer reader and `S3FileIO` pull them in. This is runtime
-  packaging only; nothing Hadoop-related runs against a cluster.
+- The shaded jar bundles Hadoop and the AWS, Azure and Google Cloud SDKs (it is
+  large, ~230 MB) because parquet-hadoop's footer reader and Iceberg's S3FileIO,
+  ADLSFileIO and GCSFileIO pull them in. This is runtime packaging only; nothing
+  Hadoop-related runs against a cluster.

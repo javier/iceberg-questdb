@@ -145,11 +145,6 @@ final class ColdPartitions {
     return null;
   }
 
-  /** URI of the cold storage root, with a trailing slash; root is the root= of cold.storage.object.store. */
-  static String rootUri(String bucket, String root) {
-    String r = root.replaceAll("^/+|/+$", "");
-    return r.isEmpty() ? "s3://" + bucket + "/" : "s3://" + bucket + "/" + r + "/";
-  }
 
   /**
    * Maps each registrable object URI to its partition, failing on any unknown state. An unknown

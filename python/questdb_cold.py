@@ -16,6 +16,7 @@ partition with its current object, relative to the cold storage root.
 import re
 from collections import namedtuple
 from datetime import datetime
+from urllib.parse import urlparse
 
 ColdPartition = namedtuple("ColdPartition", ["timestamp", "state", "seq_txn", "path"])
 
@@ -87,13 +88,135 @@ def fetch_table_dirs(conf):
     return {str(d): str(n) for n, d in df.itertuples(index=False, name=None)}
 
 
+# Settings of a QuestDB object store string that are credentials. The tools never use
+# them: they read with credentials of their own (ideally read-only), so copying
+# QuestDB's string, secrets and all, never hands its write access to another program.
+CREDENTIAL_KEYS = frozenset({"access_key_id", "secret_access_key", "session_token", "account_key",
+                             "sas_token", "credential", "credential_path", "token", "client_secret"})
+
+AZURE_DEFAULT_SUFFIX = "core.windows.net"
+
+
+def parse_object_store(conf):
+    """Split a QuestDB object store string, `service::key=value;key=value;`, into (service, params).
+
+    The same format as `cold.storage.object.store` in server.conf; `;;` is a literal `;`.
+    """
+    service, sep, rest = conf.strip().partition("::")
+    if not sep or not service:
+        raise SystemExit(f"--store must look like QuestDB's cold.storage.object.store, e.g. "
+                         f"'s3::bucket=my-bucket;root=cold;region=eu-west-1;', got {conf!r}")
+    params, key, buf, i = {}, None, [], 0
+    while i < len(rest):
+        c = rest[i]
+        if key is None and c == "=":
+            key, buf = "".join(buf).strip(), []
+        elif c == ";" and rest[i + 1:i + 2] == ";" and key is not None:
+            buf.append(";")
+            i += 1
+        elif c == ";":
+            if key is not None:
+                params[key] = "".join(buf)
+            key, buf = None, []
+        else:
+            buf.append(c)
+        i += 1
+    if key is not None:
+        params[key] = "".join(buf)
+    return service.strip().lower(), params
+
+
+class ColdStore:
+    """Where QuestDB keeps cold storage: one of its object stores, as engines address it.
+
+    Built from QuestDB's own `cold.storage.object.store` string, so the tools support
+    exactly the backends QuestDB does: s3, azblob (Azure Blob Storage), gcs (Google
+    Cloud Storage) and fs (a filesystem, usually an NFS mount). Every object is
+    `root_uri() + partition_path`. Credential settings in the string are ignored.
+    """
+
+    SERVICES = ("s3", "azblob", "gcs", "fs")
+
+    def __init__(self, service, params):
+        if service not in self.SERVICES:
+            raise SystemExit(f"unsupported object store {service!r}; QuestDB cold storage uses one of "
+                             f"{', '.join(self.SERVICES)}")
+        self.service = service
+        self.params = dict(params)
+        self.ignored_credentials = sorted(k for k in self.params if k in CREDENTIAL_KEYS)
+        required = {"s3": ("bucket",), "gcs": ("bucket",), "azblob": ("container", "account_name"),
+                    "fs": ("root",)}[service]
+        missing = [k for k in required if not self.params.get(k)]
+        if missing:
+            raise SystemExit(f"{service} object store string is missing {', '.join(missing)}")
+        if service == "fs" and not self.params["root"].startswith("/"):
+            raise SystemExit(f"fs object store root must be an absolute path, got {self.params['root']!r}")
+
+    @classmethod
+    def parse(cls, conf):
+        return cls(*parse_object_store(conf))
+
+    def get(self, key):
+        value = self.params.get(key)
+        return value if value else None
+
+    def with_root(self, root):
+        """The same store with another root (the --prefix source)."""
+        return ColdStore(self.service, {**self.params, "root": root})
+
+    def azure_account_host(self, kind="dfs"):
+        """`<account>.<kind>.<suffix>`: the host engines use in abfss:// (dfs) and wasbs:// (blob) URIs.
+
+        The suffix comes from QuestDB's endpoint for Azure's own clouds
+        (`https://acct.blob.core.windows.net` -> core.windows.net); any other endpoint
+        (an emulator, a private link) keeps the public suffix, and engines are pointed
+        at the endpoint by configuration.
+        """
+        account = self.params["account_name"]
+        host = urlparse(self.get("endpoint") or "").hostname or ""
+        prefix = f"{account}.blob."
+        suffix = host[len(prefix):] if host.startswith(prefix) else AZURE_DEFAULT_SUFFIX
+        return f"{account}.{kind}.{suffix}"
+
+    def azure_custom_endpoint(self):
+        """QuestDB's Azure endpoint when it is not the account's public one, else None."""
+        endpoint = self.get("endpoint")
+        if not endpoint:
+            return None
+        host = urlparse(endpoint).hostname or ""
+        return None if host == self.azure_account_host("blob") else endpoint.rstrip("/")
+
+    def root_uri(self, azure_scheme="abfss"):
+        """URI of the cold storage root, with a trailing slash.
+
+        Azure objects are `abfss://container@account.dfs.<suffix>/...` by default, the
+        form Iceberg engines use. azure_scheme="az" gives DuckDB's Blob API form,
+        `az://container/...` (the account comes from the DuckDB secret), which also works
+        on storage accounts without a hierarchical namespace.
+        """
+        root = (self.get("root") or "").strip("/")
+        if self.service == "fs":
+            return f"file:///{root}/"
+        if self.service == "s3":
+            base = f"s3://{self.params['bucket']}/"
+        elif self.service == "gcs":
+            base = f"gs://{self.params['bucket']}/"
+        elif azure_scheme == "az":
+            base = f"az://{self.params['container']}/"
+        else:
+            base = f"abfss://{self.params['container']}@{self.azure_account_host()}/"
+        return base + (f"{root}/" if root else "")
+
+    def __str__(self):
+        return self.root_uri()
+
+
 def root_uri(bucket, root):
-    """URI of the cold storage root, with a trailing slash.
+    """URI of an S3 cold storage root, with a trailing slash (the --bucket/--root shorthand).
 
     `root` is the `root=` of `cold.storage.object.store`, possibly empty.
     """
-    root = root.strip("/")
-    return f"s3://{bucket}/{root}/" if root else f"s3://{bucket}/"
+    return ColdStore("s3", {"bucket": bucket, "root": root or ""}).root_uri()
 
 
 def current_files(partitions, base_uri):

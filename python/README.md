@@ -5,10 +5,11 @@
 > production-hardened tool. For full context and the recommended workflow, see the
 > QuestDB guide: https://questdb.com/docs/tutorials/questdb-to-iceberg/
 
-Register QuestDB's S3 cold-storage Parquet as an Apache Iceberg table **without
+Register QuestDB's cold-storage Parquet as an Apache Iceberg table **without
 copying or rewriting any data**, and keep it in sync as QuestDB changes it.
 PyIceberg writes only Iceberg metadata (manifests) that point at the Parquet files
-already in your bucket, and partitions the table by `hour(timestamp)`.
+already in QuestDB's cold storage (Amazon S3, Azure Blob Storage, Google Cloud
+Storage or an NFS mount), and partitions the table by `hour(timestamp)`.
 
 The dataset is an FX order book: `timestamp`, `symbol`, `bids` and `asks` as
 `list<list<double>>`, plus `best_bid` / `best_ask`, partitioned by hour in QuestDB.
@@ -17,8 +18,8 @@ The dataset is an FX order book: `timestamp`, `symbol`, `bids` and `asks` as
 > **The registered Parquet is the only copy of QuestDB's cold data.** Iceberg
 > snapshot expiry, `DROP TABLE ... PURGE` and orphan file removal can delete it.
 > This tool sets `gc.enabled=false` on every table it manages, but the real
-> protection is read-only S3 credentials on the QuestDB bucket for everything
-> except QuestDB. Read
+> protection is read-only access to QuestDB's cold storage for everything except
+> QuestDB. Read
 > [Protecting QuestDB's files from deletion](../README.md#protecting-questdbs-files-from-deletion)
 > before running any maintenance on these tables.
 
@@ -36,44 +37,47 @@ The dataset is an FX order book: `timestamp`, `symbol`, `bids` and `asks` as
   [Supported QuestDB versions](../README.md#supported-questdb-versions)), reachable
   over QWP (the WebSocket protocol on the HTTP port, 9000 by default), with a user or
   token that can see the table
-- AWS credentials that can read the data bucket and write the warehouse bucket
-  (see **AWS authentication** below)
+- Read access to QuestDB's cold storage and write access to the warehouse (see
+  **Storage authentication** below). For Azure also `pip install adlfs`, for Google
+  Cloud Storage nothing extra (pyarrow reads it).
 
 ## Usage
 
-Nothing site-specific is hardcoded: `--bucket`, `--root`, `--region` and
-`--warehouse` are required, plus `--table` or `--all-tables`. `--bucket` and
-`--root` are the `bucket=` and `root=` of QuestDB's `cold.storage.object.store`
-setting. Keep `--warehouse` (where Iceberg writes table metadata) in a bucket
-**separate from your data bucket**: the script never assumes one. Put the QuestDB
-connect string in `QDB_CLIENT_CONF` so the credentials stay off the command line.
-Fill in your own values:
+Nothing site-specific is hardcoded. `--store` is QuestDB's own
+`cold.storage.object.store` value (or set `QDB_COLD_STORE`); the tool takes the
+location from it and ignores any credentials in it. See
+[Storage backends](../README.md#storage-backends) for the four forms and how each is
+addressed. For S3, `--bucket`/`--root`/`--region` (the `bucket=`, `root=` and
+`region=` of that setting) still work as a shorthand. Keep `--warehouse` (where
+Iceberg writes table metadata) **out of QuestDB's cold storage**: the script never
+assumes one. Put the QuestDB connect string in `QDB_CLIENT_CONF` so the credentials
+stay off the command line. Fill in your own values:
 
 ```bash
 export QDB_CLIENT_CONF='wss::addr=YOUR_QUESTDB_HOST:9000;token=YOUR_TOKEN;'
+export QDB_COLD_STORE='s3::bucket=YOUR_DATA_BUCKET;root=YOUR_COLD_STORAGE_ROOT;region=YOUR_REGION;'
 
 # sync every QuestDB table that has cold partitions (the command to schedule)
-python questdb_to_iceberg.py --all-tables \
-  --bucket    YOUR_DATA_BUCKET \
-  --root      YOUR_COLD_STORAGE_ROOT \
-  --region    YOUR_REGION \
-  --warehouse s3://YOUR_ICEBERG_BUCKET/warehouse
+python questdb_to_iceberg.py --all-tables --warehouse s3://YOUR_ICEBERG_BUCKET/warehouse
 
 # or sync one table
-python questdb_to_iceberg.py --table YOUR_TABLE --bucket ... --root ... --region ... --warehouse ...
+python questdb_to_iceberg.py --table YOUR_TABLE --warehouse ...
 
 # print what a sync would change, commit nothing
-python questdb_to_iceberg.py --all-tables --bucket ... --root ... --region ... --warehouse ... --dry-run
+python questdb_to_iceberg.py --all-tables --warehouse ... --dry-run
 
-# drop and re-register one table from scratch (catalog only; S3 data untouched)
-python questdb_to_iceberg.py --table ... --bucket ... --root ... --region ... --warehouse ... --rebuild
+# drop and re-register one table from scratch (catalog only; data files untouched)
+python questdb_to_iceberg.py --table ... --warehouse ... --rebuild
+
+# the S3 shorthand instead of --store
+python questdb_to_iceberg.py --all-tables --bucket ... --root ... --region ... --warehouse ...
 ```
 
-Key flags (`--help` for all): `--bucket`, `--root`, `--region`, `--warehouse`
-(required), `--table` or `--all-tables`, `--questdb` (defaults to
-`$QDB_CLIENT_CONF`), `--reconcile`, `--drop-missing`, plus `--profile`,
-`--sso-profile`, `--namespace`, `--catalog-db`, `--ts-col`, `--dry-run`,
-`--allow-empty`, `--rebuild`, `--sample-rows`.
+Key flags (`--help` for all): `--store` (or `$QDB_COLD_STORE`, or the S3 shorthand
+`--bucket`/`--root`/`--region`), `--warehouse` (required), `--table` or
+`--all-tables`, `--questdb` (defaults to `$QDB_CLIENT_CONF`), `--reconcile`,
+`--drop-missing`, plus `--profile`, `--sso-profile`, `--namespace`, `--catalog-db`,
+`--ts-col`, `--dry-run`, `--allow-empty`, `--rebuild`, `--sample-rows`.
 
 ### Sync everything on a schedule
 
@@ -81,8 +85,8 @@ Key flags (`--help` for all): `--bucket`, `--root`, `--region`, `--warehouse`
 default, comfortably inside QuestDB's 30-minute garbage collection grace period):
 
 ```bash
-*/15 * * * * QDB_CLIENT_CONF='wss::addr=...;token=...;' python /path/to/questdb_to_iceberg.py \
-  --all-tables --bucket ... --root ... --region ... --warehouse ... --sample-rows 0
+*/15 * * * * QDB_CLIENT_CONF='wss::addr=...;token=...;' QDB_COLD_STORE='s3::bucket=...;root=...;region=...;' \
+  python /path/to/questdb_to_iceberg.py --all-tables --warehouse ... --sample-rows 0
 ```
 
 Each run first reconciles the catalog with QuestDB, then syncs every QuestDB table
@@ -120,9 +124,10 @@ The Iceberg **table name is the QuestDB table name**. `--namespace` (default
 `questdb`) is prepended, and a **`_v2` suffix is always appended**, so `--table
 market_data` gives `questdb.market_data_v2`.
 
-**Parquet you copied yourself.** Instead of `--root`, `--prefix PREFIX` registers
-every `.parquet` under `s3://BUCKET/PREFIX` (the table name defaults to the last
-prefix segment) and syncs the same way. QuestDB open source embeds Parquet field
+**Parquet you copied yourself.** `--prefix PREFIX` registers every `.parquet` under
+PREFIX in the store's bucket or container (an absolute directory for a filesystem
+store) instead of asking QuestDB; the table name defaults to the last prefix
+segment, and it syncs the same way. QuestDB open source embeds Parquet field
 IDs in its own Parquet, which Iceberg cannot register in place, so the tool refuses
 such files; `copy_without_field_ids.py` copies a table's closed partitions to a
 prefix without them.
@@ -170,7 +175,7 @@ slate or a schema change; it drops the catalog entry and re-registers all files
 | Snapshot isolation / time travel | no | yes |
 | Maintenance to stay current | none | schedule the sync |
 
-## Why the files come from QuestDB, not from an S3 listing
+## Why the files come from QuestDB, not from listing the bucket
 
 QuestDB Enterprise 5.0 changed how cold storage lays out its objects. Each uploaded
 version of a partition (a *base*) gets a key of its own,
@@ -215,7 +220,23 @@ As safety nets, the run refuses to empty a table when QuestDB reports no
 registrable partitions (a mistyped `--table`, for example) unless you pass
 `--allow-empty`, and a failed QuestDB query stops it before anything changes.
 
-## AWS authentication
+## Storage authentication
+
+The tool never uses credentials from `--store`; it reads QuestDB's cold storage with
+its own, which should be read-only. Each backend's credentials are isolated in one
+function you can replace:
+
+- **S3** (and an S3 warehouse): `get_aws_credentials()`, below.
+- **Azure Blob Storage**: `azure_props()`. It uses `AZURE_STORAGE_SAS_TOKEN` (a SAS
+  with read and list permissions only, the recommended choice), else
+  `AZURE_STORAGE_KEY`, else Microsoft Entra ID through `DefaultAzureCredential`
+  (environment, managed identity, `az login`). QuestDB's `endpoint=` is used when it
+  is not the account's public one. Reads go through `adlfs`.
+- **Google Cloud Storage**: `gcs_props()`. It uses Application Default Credentials
+  (`gcloud auth application-default login`, `GOOGLE_APPLICATION_CREDENTIALS`, or the
+  attached service account). `STORAGE_EMULATOR_HOST` points it at an emulator.
+- **Filesystem** (NFS): no credentials. Mount the share read-only, at the same path
+  on every machine that reads the catalog.
 
 All AWS credential handling is isolated in one function, `get_aws_credentials()`.
 The default uses an AWS SSO profile (refreshing the session if expired). If you
@@ -230,8 +251,8 @@ c = boto3.Session().get_credentials().get_frozen_credentials()
 return AwsCredentials(c.access_key, c.secret_key, c.token)
 ```
 
-Everything downstream (boto3 client, pyarrow filesystem, catalog properties)
-derives from the returned `AwsCredentials`; nothing else needs to change. The
+Everything downstream (the catalog's FileIO, footer reads, listing) derives from the
+returned `AwsCredentials`; nothing else needs to change. The
 `token` is `None` for static (non-STS) keys, and the catalog props omit the
 session-token key in that case.
 
@@ -325,32 +346,28 @@ check — forces the downcast there via the small `ns_downcast_compat()` context
 manager, scoped to the registration (original restored on exit). Microsecond tables
 take this path as a no-op.
 
-## UUID columns land as `fixed[16]` (for now)
+## UUID columns: native `uuid` with a recent pyarrow
 
 QuestDB stores UUIDs (e.g. `trade_id`, `order_id`) as a 16-byte fixed column and
-writes the Parquet **`UUID` logical type** on it — which is exactly how Iceberg
+writes the Parquet **`UUID` logical type** on it, which is exactly how Iceberg
 encodes its own `uuid` type (`fixed_len_byte_array(16)` + UUID logical type). So
-the bytes on disk are already a valid Iceberg `uuid` column; QuestDB is doing the
-right thing.
+the bytes on disk are already a valid Iceberg `uuid` column.
 
-The catch is the read toolchain, not the data. pyarrow (tested on 20.0.0) reads
-the column back as plain `fixed_size_binary[16]` and does not promote the UUID
-logical type to its `pa.uuid()` extension, so PyIceberg infers Iceberg `fixed[16]`
-and the values display as binary. Forcing the table schema to `uuid` does not help
-yet: `create_table` accepts it, but `add_files` then fails with
-`ArrowNotImplementedError: extension` because the UUID extension is not wired
-through PyIceberg's add_files path in this release.
+Whether the Python tool records it as `uuid` depends on pyarrow, with no script
+changes: pyarrow 26.0.1 reads the logical type as its `arrow.uuid` extension, so the
+table gets a native `uuid` column that reads back as real UUIDs (verified on
+2026-12-15). pyarrow 20.0.0 read it as plain `fixed_size_binary[16]`, which the tool
+then registered as Iceberg `fixed[16]`: still lossless and zero-copy, just
+displayed as binary. Upgrade pyarrow to get `uuid`; an existing `fixed[16]` table
+keeps its type until it is rebuilt with `--rebuild`.
 
-This is harmless and lossless — the 16 bytes *are* the UUID, the column stays
-zero-copy and queryable, and you can format it to the canonical
-`8-4-4-4-12` string in the query engine. No workaround is added here on purpose:
-because QuestDB already writes the correct UUID logical type, the column will map
-to Iceberg `uuid` automatically, with no script changes, once pyarrow surfaces the
-logical type as `pa.uuid()` on read (or PyIceberg matures its extension handling).
+## Array columns are binary in cold storage
 
-Note this is a *registration/inference* limitation, not a read one: when a table
-already declares the column as `uuid` (e.g. one created by the Java version),
-PyIceberg **reads** it back as a proper `arrow.uuid` extension.
+QuestDB writes array columns to cold storage in its own binary layout by default, so
+they register as Iceberg `binary` rather than as lists. See
+[Array columns](../README.md#array-columns) for when they can be Parquet lists
+instead. A table whose partitions mix both encodings is refused before anything is
+committed or created, naming the file and column.
 
 ## Reading any catalog: `iceberg_reader.py`
 
