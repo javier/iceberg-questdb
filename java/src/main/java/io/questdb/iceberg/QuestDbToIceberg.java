@@ -217,6 +217,7 @@ public final class QuestDbToIceberg {
 
     if (a.allTables) {
       // Every QuestDB table with cold partitions. One table failing does not stop the others.
+      List<String> staleTables = new ArrayList<>();
       for (String t : new TreeSet<>(ColdPartitions.fetchTableDirs(a.questdb).values())) {
         try {
           List<ColdPartition> partitions = ColdPartitions.fetch(a.questdb, t);
@@ -229,20 +230,27 @@ public final class QuestDbToIceberg {
             System.out.println("no registrable files yet; skipped");
             continue;
           }
-          syncTable(a, catalog, io, t, wanted, ColdPartitions.tableDirOf(partitions));
+          SyncResult r = syncTable(a, catalog, io, t, wanted, ColdPartitions.tableDirOf(partitions), partitions);
+          if (!r.stale().isEmpty()) {
+            staleTables.add(t);
+          }
         } catch (Exception e) {
           failures++;
           System.out.println("FAILED " + t + ": " + e.getMessage());
         }
       }
-      System.exit(failures == 0 ? 0 : 1);
+      if (!staleTables.isEmpty()) {
+        System.out.println("\nstale catalog found for: " + String.join(", ", staleTables) + " (see the warnings above)");
+      }
+      System.exit(exitCode(failures, !staleTables.isEmpty()));
     }
 
     // a single table: QuestDB's current objects, or a listing of --prefix
     Map<String, ColdPartition> wanted;
     String tableDir = null;
+    List<ColdPartition> partitions = null;
     if (a.prefix == null) {
-      List<ColdPartition> partitions = ColdPartitions.fetch(a.questdb, a.table);
+      partitions = ColdPartitions.fetch(a.questdb, a.table);
       System.out.println("QuestDB table " + a.table + ": " + ColdPartitions.summarize(partitions));
       wanted = ColdPartitions.currentFiles(partitions, store.rootUri());
       tableDir = ColdPartitions.tableDirOf(partitions);
@@ -255,12 +263,23 @@ public final class QuestDbToIceberg {
           + "(check --table / --prefix, or pass --allow-empty to empty the Iceberg table).");
       System.exit(1);
     }
-    Table table = syncTable(a, catalog, io, a.table, wanted, tableDir);
-    if (table != null && !a.dryRun) {
-      printSummary(table, a.sampleRows);
+    SyncResult result = syncTable(a, catalog, io, a.table, wanted, tableDir, partitions);
+    if (result.table() != null && !a.dryRun) {
+      printSummary(result.table(), a.sampleRows);
     }
-    System.exit(failures == 0 ? 0 : 1);
+    System.exit(exitCode(failures, !result.stale().isEmpty()));
   }
+
+  /** 1 if anything failed, else STALE_EXIT_CODE if a stale catalog was found (synced, but queries were wrong), else 0. */
+  static int exitCode(int failures, boolean stale) {
+    if (failures > 0) {
+      return 1;
+    }
+    return stale ? ColdPartitions.STALE_EXIT_CODE : 0;
+  }
+
+  /** A synced table (null if none exists) and the registered files QuestDB had already deleted. */
+  record SyncResult(Table table, List<String> stale) {}
 
   /** Properties every sync keeps on the table: gc.enabled=false, plus the QuestDB tags. */
   static Map<String, String> managedProperties(String tableName, String tableDir) {
@@ -277,9 +296,12 @@ public final class QuestDbToIceberg {
     return props;
   }
 
-  /** Make one Iceberg table reference exactly {@code wanted}. Returns the table, or null if none exists. */
-  static Table syncTable(Args a, JdbcCatalog catalog, FileIO io, String tableName,
-      Map<String, ColdPartition> wanted, String tableDir) throws IOException {
+  /**
+   * Make one Iceberg table reference exactly {@code wanted}. {@code partitions} is null for the
+   * --prefix source; otherwise it is used to spot registered files QuestDB had already deleted.
+   */
+  static SyncResult syncTable(Args a, JdbcCatalog catalog, FileIO io, String tableName,
+      Map<String, ColdPartition> wanted, String tableDir, List<ColdPartition> partitions) throws IOException {
     TableIdentifier id = TableIdentifier.of(Namespace.of(a.namespace), tableName);
     if (a.rebuild && !a.dryRun && catalog.tableExists(id)) {
       System.out.println("--rebuild: dropping existing Iceberg table (data files left intact)");
@@ -304,9 +326,14 @@ public final class QuestDbToIceberg {
     for (String p : toRemove) {
       System.out.println("  - " + p);
     }
+    List<String> stale = partitions == null ? List.of()
+        : ColdPartitions.staleFiles(toRemove, p -> io.newInputFile(p).exists());
+    if (!stale.isEmpty()) {
+      System.out.println(ColdPartitions.staleWarning(stale));
+    }
     if (a.dryRun) {
       System.out.println("--dry-run: nothing committed");
-      return table;
+      return new SyncResult(table, stale);
     }
 
     Map<String, String> props = managedProperties(tableName, tableDir);
@@ -328,7 +355,7 @@ public final class QuestDbToIceberg {
     if (toAdd.isEmpty() && toRemove.isEmpty()) {
       System.out.println(table == null ? "nothing to register and no Iceberg table yet; nothing created"
           : "nothing to do; table is up to date");
-      return table;
+      return new SyncResult(table, stale);
     }
     // QuestDB open source embeds 0-based Parquet field IDs; Iceberg reads such files by ID, which
     // would not match the table's IDs. Refuse rather than register columns that bind wrongly.
@@ -379,7 +406,7 @@ public final class QuestDbToIceberg {
     commit(target, newFiles, toRemove, registered);
     System.out.println("committed: added " + toAdd.size() + ", removed " + toRemove.size());
     target.refresh();
-    return target;
+    return new SyncResult(target, stale);
   }
 
   /**

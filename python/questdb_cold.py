@@ -237,6 +237,44 @@ def current_files(partitions, base_uri):
     return files
 
 
+def stale_files(removed, exists):
+    """Registered files that QuestDB had already deleted before this sync.
+
+    `removed` are the files a sync takes out of the catalog; `exists(uri)` asks the
+    object store. A removed file that no longer exists was garbage collected while
+    the catalog still pointed at it: the sync ran less often than QuestDB's garbage
+    collection grace period. The sync still converges; this only reports that
+    queries ran against a stale catalog.
+
+    The object store is asked, not table_cold_partitions(): that function returns one
+    row per partition (its newest active base), so a partition's previous base drops
+    out of it as soon as the partition moves, long before QuestDB deletes it. A file
+    whose check fails (permissions, network) is not reported.
+    """
+    stale = []
+    for f in sorted(removed):
+        try:
+            if not exists(f):
+                stale.append(f)
+        except Exception:  # noqa: BLE001 - unknown is not stale
+            pass
+    return stale
+
+
+STALE_EXIT_CODE = 3  # 2 is taken: argparse (and the Java tool) exit 2 on usage errors
+
+
+def stale_warning(stale):
+    """The warning printed when a sync finds stale_files()."""
+    shown = "".join(f"\n    {f}" for f in stale[:5]) + (f"\n    ... {len(stale) - 5} more" if len(stale) > 5 else "")
+    return (f"WARNING: the catalog was stale: {len(stale)} registered file(s) had already been deleted by "
+            f"QuestDB's garbage collection before this sync:{shown}\n"
+            "  Until now, queries over those partitions read files that no longer exist (or still saw a "
+            "dropped partition's rows until QuestDB deleted it). The sync has fixed the catalog. Run it more "
+            "often than cold.storage.gc.partition.grace.period (30 minutes by default). "
+            f"Exit code {STALE_EXIT_CODE} flags this.")
+
+
 def listed_files(uris):
     """Map each listed Parquet URI to a placeholder partition, for the --prefix source.
 

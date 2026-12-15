@@ -66,8 +66,9 @@ from pyiceberg.io import load_file_io
 from pyiceberg.table import TableProperties, _parquet_files_to_data_files
 from pyiceberg.transforms import HourTransform
 
-from questdb_cold import (ColdStore, current_files, fetch_cold_partitions, fetch_table_dirs, listed_files,
-                          summarize, table_dir_of, table_name_from_prefix)
+from questdb_cold import (STALE_EXIT_CODE, ColdStore, current_files, fetch_cold_partitions, fetch_table_dirs,
+                          listed_files, stale_files, stale_warning, summarize, table_dir_of,
+                          table_name_from_prefix)
 
 
 # ===========================================================================
@@ -511,8 +512,12 @@ def parse_args():
     return args
 
 
-def sync_table(args, catalog, table, wanted, table_dir):
-    """Make one Iceberg table reference exactly `wanted`. Returns the loaded table, or None."""
+def sync_table(args, catalog, table, wanted, table_dir, partitions=None):
+    """Make one Iceberg table reference exactly `wanted`.
+
+    Returns (table or None, stale): stale lists registered files QuestDB had already
+    deleted (see questdb_cold.stale_files); `partitions` is None for the --prefix source.
+    """
     identifier = iceberg_identifier(args.namespace, table)
     if args.rebuild and catalog.table_exists(identifier) and not args.dry_run:
         print("--rebuild: dropping existing Iceberg table (data files left intact)")
@@ -524,22 +529,25 @@ def sync_table(args, catalog, table, wanted, table_dir):
     print(f"Iceberg {identifier}: {len(registered)} files registered, "
           f"{len(to_add)} to add, {len(to_remove)} to remove")
     print_plan(wanted, to_add, to_remove)
+    stale = stale_files(to_remove, lambda f: tbl.io.new_input(f).exists()) if partitions else []
+    if stale:
+        print(stale_warning(stale))
     props = managed_properties(table_dir)
 
     if args.dry_run:
         print("--dry-run: nothing committed")
-        return tbl
+        return tbl, stale
     if not to_add and not to_remove:
         if tbl is None:
             print("nothing to register and no Iceberg table yet; nothing created")
-            return None
+            return None, stale
         changed = props_to_set(tbl.properties, props)
         if changed:
             with tbl.transaction() as tx:
                 tx.set_properties(**changed)
             print(f"set {', '.join(sorted(changed))}")
         print("nothing to do; table is up to date")
-        return catalog.load_table(identifier)
+        return catalog.load_table(identifier), stale
 
     if args.prefix is not None:
         refuse_field_ids(catalog, to_add)
@@ -571,7 +579,7 @@ def sync_table(args, catalog, table, wanted, table_dir):
     except ValueError as e:  # PyIceberg's own check of a file against the table's schema
         raise SystemExit(f"PyIceberg refused a file for {identifier}; nothing was committed: {e}") from e
     print(f"committed: added {len(to_add)}, removed {len(to_remove)}")
-    return catalog.load_table(identifier)
+    return catalog.load_table(identifier), stale
 
 
 def reconcile(args, catalog):
@@ -669,6 +677,7 @@ def main():
 
     if args.all_tables:
         # Every QuestDB table with cold partitions. One table failing does not stop the others.
+        stale_tables = []
         for table in cold_tables(args.questdb):
             try:
                 partitions = fetch_cold_partitions(args.questdb, table)
@@ -679,12 +688,17 @@ def main():
                 if not wanted and not args.allow_empty:
                     print("no registrable files yet; skipped")
                     continue
-                sync_table(args, catalog, table, wanted, table_dir_of(partitions))
+                _, stale = sync_table(args, catalog, table, wanted, table_dir_of(partitions), partitions)
+                if stale:
+                    stale_tables.append(table)
             except (Exception, SystemExit) as e:  # noqa: BLE001 - report and carry on
                 failures += 1
                 print(f"FAILED {table}: {e}")
-        raise SystemExit(1 if failures else 0)
+        if stale_tables:
+            print(f"\nstale catalog found for: {', '.join(stale_tables)} (see the warnings above)")
+        raise SystemExit(exit_code(failures, stale_tables))
 
+    partitions = None
     if args.prefix is None:
         partitions = fetch_cold_partitions(args.questdb, args.table)
         print(f"QuestDB table {args.table}: {summarize(partitions)}")
@@ -699,10 +713,17 @@ def main():
         raise SystemExit("No registrable files for this table; refusing to sync (check --table / --prefix, "
                          "or pass --allow-empty to empty the Iceberg table).")
 
-    tbl = sync_table(args, catalog, args.table, wanted, table_dir)
+    tbl, stale = sync_table(args, catalog, args.table, wanted, table_dir, partitions)
     if tbl is not None and not args.dry_run:
         print_summary(tbl, args.sample_rows)
-    raise SystemExit(1 if failures else 0)
+    raise SystemExit(exit_code(failures, stale))
+
+
+def exit_code(failures, stale):
+    """1 if anything failed, else 3 if a stale catalog was found (synced, but queries were wrong), else 0."""
+    if failures:
+        return 1
+    return STALE_EXIT_CODE if stale else 0
 
 
 if __name__ == "__main__":

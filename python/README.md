@@ -92,7 +92,9 @@ default, comfortably inside QuestDB's 30-minute garbage collection grace period)
 Each run first reconciles the catalog with QuestDB, then syncs every QuestDB table
 that has cold partitions, creating Iceberg tables for new ones. A table that fails
 does not stop the others, and the run exits non-zero if any failed, so cron or your
-monitoring can alert on it.
+monitoring can alert on it: 1 if a table failed, 3 if every table synced but one
+had a stale catalog (see [Sync more often than the garbage collection grace
+period](#why-the-files-come-from-questdb-not-from-listing-the-bucket)).
 
 The reconcile step follows QuestDB's table lifecycle. Every table this tool or the
 Java tool syncs is marked `questdb.registered-by=questdb` and carries its QuestDB
@@ -208,7 +210,15 @@ Two consequences to plan for:
 - **Sync more often than the garbage collection grace period.** Once QuestDB
   deletes an object that Iceberg still references, queries over that partition
   fail until the next sync swaps in the new object. A late sync still converges:
-  removing a reference does not need the object to exist.
+  removing a reference does not need the object to exist. It also tells you it
+  was late: before removing a file, the sync checks whether the object still
+  exists, and if QuestDB already deleted it, the sync prints a stale-catalog
+  warning and exits with code **3** after fixing the catalog (1 still means
+  something failed). Alert on exit code 3 too: it means the schedule is too slow.
+  The check costs one existence request per removed file, and most runs remove
+  none. It asks the object store rather than QuestDB because
+  `table_cold_partitions()` shows only each partition's newest object, so a
+  moved partition's old object leaves that list long before QuestDB deletes it.
 - **Late rows are invisible until compacted.** Rows that arrive after a partition
   went cold stay on QuestDB's local disk until compaction writes them into a new
   object (by default once they reach 128 MiB and 25% of the object). Until then

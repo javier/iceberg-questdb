@@ -111,7 +111,12 @@ committing.
 
 Run it more often than QuestDB's `cold.storage.gc.partition.grace.period` (30
 minutes by default): once QuestDB deletes an object that Iceberg still references,
-queries over that partition fail until the next sync swaps in the new object.
+queries over that partition fail until the next sync swaps in the new object. The
+sync notices when that happened: it checks that each file it removes still exists,
+and if QuestDB already deleted one, it prints a stale-catalog warning and exits with
+code **3** after fixing the catalog (1 means something failed, 2 a usage error).
+Alert on exit code 3 too, since it means the schedule is too slow. Details in the
+[Python README](../python/README.md#why-the-files-come-from-questdb-not-from-listing-the-bucket).
 
 What gets registered, by QuestDB state (see
 [Supported QuestDB versions](../README.md#supported-questdb-versions)):
