@@ -60,20 +60,35 @@ import sys
 import duckdb
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from questdb_cold import (current_files, fetch_cold_partitions, listed_files, root_uri,  # noqa: E402
-                          summarize, table_name_from_prefix)
+from questdb_cold import (current_files, fetch_cold_partitions, fetch_table_dirs, listed_files,  # noqa: E402
+                          root_uri, summarize, table_dir_of, table_name_from_prefix)
+
+# The DuckLake table comment that ties it to its QuestDB table directory, so --reconcile can
+# follow a RENAME TABLE (QuestDB keeps the directory and the object keys) and spot a DROP TABLE.
+# Only tables carrying it are ever renamed or dropped.
+TAG = "questdb-table-dir="
 
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--questdb", default=os.environ.get("QDB_CLIENT_CONF"),
-                   help="QWP connect string of a QuestDB instance that can read the table, "
+                   help="QWP connect string of a QuestDB instance that can read the tables, "
                         "e.g. 'wss::addr=host:9000;token=...;'. Defaults to $QDB_CLIENT_CONF, "
                         "which keeps credentials off the command line")
-    p.add_argument("--table", help="QuestDB table name (also the DuckLake table name); required with --root. "
-                                   "With --prefix it defaults to the last prefix segment, cut at '~'")
-    p.add_argument("--bucket", required=True, help="S3 bucket holding the Parquet")
-    src = p.add_mutually_exclusive_group(required=True)
+    what = p.add_mutually_exclusive_group()
+    what.add_argument("--table", help="QuestDB table name (also the DuckLake table name); required with --root "
+                                      "unless --all-tables. With --prefix it defaults to the last prefix segment")
+    what.add_argument("--all-tables", action="store_true",
+                      help="with --root: reconcile, then sync every QuestDB table that has cold partitions. "
+                           "One command to run on a schedule")
+    p.add_argument("--reconcile", action="store_true",
+                   help="follow QuestDB RENAME TABLE (rename the DuckLake table) and report or drop DuckLake "
+                        "tables whose QuestDB table was dropped; no file sync. --all-tables includes it")
+    p.add_argument("--drop-missing", action="store_true",
+                   help="with --reconcile / --all-tables: drop DuckLake tables whose QuestDB table no longer "
+                        "exists. Off by default: a table hidden by permissions looks dropped too")
+    p.add_argument("--bucket", help="S3 bucket holding the Parquet (required to sync)")
+    src = p.add_mutually_exclusive_group()
     src.add_argument("--root",
                      help="QuestDB source (Enterprise cold storage): the root= of cold.storage.object.store, "
                           "e.g. cold; '' for none. Files come from table_cold_partitions() over QWP")
@@ -96,14 +111,83 @@ def parse_args():
                         "so a wrong table name cannot empty the DuckLake table)")
     p.add_argument("--sample-rows", type=int, default=3)
     args = p.parse_args()
-    if args.root is not None:
+    syncing = args.table is not None or args.all_tables or args.prefix is not None
+    if args.reconcile and not syncing:
+        if not args.questdb:
+            p.error("--reconcile needs --questdb (or QDB_CLIENT_CONF)")
+        return args
+    if args.bucket is None or (args.root is None and args.prefix is None):
+        p.error("to sync, pass --bucket and one source: --root (QuestDB) or --prefix (listing)")
+    if args.prefix is not None:
+        if args.all_tables or args.reconcile:
+            p.error("--all-tables and --reconcile need the QuestDB source (--root)")
         if not args.table:
-            p.error("--table is required with --root")
+            args.table = table_name_from_prefix(args.prefix)
+    else:
+        if not args.table and not args.all_tables:
+            p.error("with --root, pass --table or --all-tables")
         if not args.questdb:
             p.error("--questdb is required with --root (or set QDB_CLIENT_CONF)")
-    elif not args.table:
-        args.table = table_name_from_prefix(args.prefix)
+    if args.all_tables and args.rebuild:
+        p.error("--rebuild works on one --table at a time")
     return args
+
+
+def table_comment(con, table):
+    r = con.execute("SELECT comment FROM duckdb_tables() WHERE database_name = 'lake' AND table_name = ?;",
+                    [table]).fetchone()
+    return r[0] if r else None
+
+
+def tag_table(con, table, table_dir, dry_run):
+    """Record the QuestDB directory on the DuckLake table (a comment), so --reconcile can follow it."""
+    if not table_dir or dry_run or not table_exists(con, table):
+        return
+    wanted = TAG + table_dir
+    if table_comment(con, table) != wanted:
+        con.execute(f"COMMENT ON TABLE lake.\"{table}\" IS '{wanted}';")
+
+
+def reconcile(con, args):
+    """Follow QuestDB renames and drops for the DuckLake tables this tool manages.
+
+    A table is matched to QuestDB by the directory in its comment, which RENAME TABLE keeps.
+    Renamed in QuestDB: the DuckLake table is renamed too (metadata only). Gone from QuestDB:
+    dropped with --drop-missing, otherwise only reported. Returns the number of problems.
+    """
+    dirs = fetch_table_dirs(args.questdb)
+    managed = [(name, comment[len(TAG):]) for name, comment in con.execute(
+        "SELECT table_name, comment FROM duckdb_tables() WHERE database_name = 'lake' ORDER BY 1;").fetchall()
+        if comment and comment.startswith(TAG)]
+    print(f"reconcile: {len(managed)} managed DuckLake tables, {len(dirs)} QuestDB tables")
+    problems = 0
+    for name, table_dir in managed:
+        if table_dir in dirs:
+            new = dirs[table_dir]
+            if new == name:
+                continue
+            if table_exists(con, new):
+                print(f"  ! lake.{name}: QuestDB renamed it to {new}, but lake.{new} already exists; not renamed")
+                problems += 1
+                continue
+            print(f"  ~ lake.{name} -> lake.{new}  (QuestDB RENAME TABLE)")
+            if not args.dry_run:
+                con.execute(f'ALTER TABLE lake."{name}" RENAME TO "{new}";')
+        elif not dirs:
+            print(f"  ! lake.{name}: QuestDB listed no tables at all; refusing to treat it as dropped")
+            problems += 1
+        elif args.drop_missing:
+            # The dropped table's files become eligible for ducklake_cleanup_old_files: never run it
+            # on this catalog (see protect_source_files).
+            print(f"  - lake.{name}: QuestDB table ({table_dir}) no longer exists; dropping")
+            if not args.dry_run:
+                con.execute(f'DROP TABLE lake."{name}";')
+        else:
+            print(f"  ? lake.{name}: QuestDB table ({table_dir}) no longer exists; "
+                  "pass --drop-missing to drop the DuckLake table")
+    if args.dry_run:
+        print("--dry-run: nothing changed")
+    return problems
 
 
 def refuse_field_ids(con, paths):
@@ -320,21 +404,54 @@ def sync(con, table, wanted, dry_run):
     print(f"committed: added {len(to_add)}, removed {len(to_remove)}")
 
 
+def sync_one(con, args, table, wanted, table_dir):
+    print(f"\n===== {table} =====")
+    if args.rebuild and not args.dry_run:
+        rebuild(con, table, wanted)
+    else:
+        sync(con, table, wanted, args.dry_run)
+    tag_table(con, table, table_dir, args.dry_run)
+
+
 def main():
     args = parse_args()
-    if args.root is not None:
+    if args.fresh and not args.dry_run:
+        for f in (args.catalog, args.catalog + ".wal"):
+            if os.path.exists(f):
+                os.remove(f)
+
+    if args.root is not None and args.table is not None:
         partitions = fetch_cold_partitions(args.questdb, args.table)
         print(f"QuestDB table {args.table}: {summarize(partitions)}")
         wanted = current_files(partitions, root_uri(args.bucket, args.root))
         if not wanted and not args.allow_empty:
             raise SystemExit("QuestDB reports no registrable cold partitions for this table; refusing "
                              "to sync (check --table, or pass --allow-empty to empty the DuckLake table).")
-
-    if args.fresh and not args.dry_run:
-        for f in (args.catalog, args.catalog + ".wal"):
-            if os.path.exists(f):
-                os.remove(f)
     con = connect(args)
+
+    failures = 0
+    if args.reconcile or args.all_tables:
+        failures += reconcile(con, args)
+        if not args.all_tables and args.table is None and args.prefix is None:
+            raise SystemExit(1 if failures else 0)
+
+    if args.all_tables:
+        # Every QuestDB table with cold partitions. One table failing does not stop the others.
+        for table in sorted(set(fetch_table_dirs(args.questdb).values())):
+            try:
+                parts = fetch_cold_partitions(args.questdb, table)
+                if not parts:
+                    continue
+                print(f"\nQuestDB table {table}: {summarize(parts)}")
+                files = current_files(parts, root_uri(args.bucket, args.root))
+                if not files and not args.allow_empty:
+                    print("no registrable files yet; skipped")
+                    continue
+                sync_one(con, args, table, files, table_dir_of(parts))
+            except (Exception, SystemExit) as e:  # noqa: BLE001 - report and carry on
+                failures += 1
+                print(f"FAILED {table}: {e}")
+        raise SystemExit(1 if failures else 0)
 
     if args.prefix is not None:
         prefix_uri = f"s3://{args.bucket}/{args.prefix.strip('/')}"
@@ -346,11 +463,10 @@ def main():
                              "--allow-empty to empty the DuckLake table).")
         registered = registered_files(con, args.table) if table_exists(con, args.table) else set()
         refuse_field_ids(con, sorted(set(wanted) - registered))
-    print(f"\n===== {args.table} =====")
-    if args.rebuild and not args.dry_run:
-        rebuild(con, args.table, wanted)
+        table_dir = None
     else:
-        sync(con, args.table, wanted, args.dry_run)
+        table_dir = table_dir_of(partitions)
+    sync_one(con, args, args.table, wanted, table_dir)
 
     if table_exists(con, args.table):
         count = con.execute(f'SELECT count(*) FROM lake."{args.table}";').fetchone()[0]
@@ -362,6 +478,7 @@ def main():
     print("\ntables now in the DuckLake catalog:")
     for r in con.execute("SELECT table_name FROM duckdb_tables() WHERE database_name = 'lake' ORDER BY 1;").fetchall():
         print("  lake." + r[0])
+    raise SystemExit(1 if failures else 0)
 
 
 if __name__ == "__main__":

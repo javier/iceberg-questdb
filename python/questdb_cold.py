@@ -52,7 +52,9 @@ def fetch_cold_partitions(conf, table):
         with questdb.connect(conf) as db:
             df = db.query(sql).to_pandas()
     except questdb.QuestDBError as e:
-        raise SystemExit(f"QuestDB query failed for table {table!r}: {e}") from e
+        hint = ("\nIf the table was renamed or dropped in QuestDB, run with --reconcile to follow it."
+                if "does not exist" in str(e) else "")
+        raise SystemExit(f"QuestDB query failed for table {table!r}: {e}{hint}") from e
     rows = []
     for ts, state, seq_txn, path in df.itertuples(index=False, name=None):
         ts = ts.to_pydatetime() if hasattr(ts, "to_pydatetime") else ts
@@ -60,6 +62,29 @@ def fetch_cold_partitions(conf, table):
             raise ValueError(f"unexpected timestamp value {ts!r} for table {table}")
         rows.append(ColdPartition(ts, str(state), seq_txn, str(path)))
     return rows
+
+
+def table_dir_of(partitions):
+    """QuestDB's directory for the table (e.g. `fx_trades~701`), from its object keys.
+
+    The directory survives RENAME TABLE, so it identifies the table across renames.
+    None when the table has no cold partitions yet.
+    """
+    for p in partitions:
+        return p.path.lstrip("/").split("/", 1)[0]
+    return None
+
+
+def fetch_table_dirs(conf):
+    """Map every table directory QuestDB knows to the table's current name."""
+    import questdb
+
+    try:
+        with questdb.connect(conf) as db:
+            df = db.query("SELECT table_name, directoryName FROM tables()").to_pandas()
+    except questdb.QuestDBError as e:
+        raise SystemExit(f"QuestDB query failed listing tables: {e}") from e
+    return {str(d): str(n) for n, d in df.itertuples(index=False, name=None)}
 
 
 def root_uri(bucket, root):

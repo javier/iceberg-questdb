@@ -15,7 +15,9 @@ PyIceberg, …) while it stays exactly where QuestDB put it.
 The table is partitioned by `hour(timestamp)`, and each re-run syncs it with
 QuestDB: new partitions are added, dropped ones removed, and partitions QuestDB
 rewrote (for example after compacting late rows) are swapped to their new object
-in the same commit. The files to register come from QuestDB's
+in the same commit. With `--all-tables`, one scheduled command keeps every QuestDB
+table with cold partitions in sync, following table renames and, on request,
+drops. The files to register come from QuestDB's
 `table_cold_partitions()` over QWP rather than from an S3 listing, because from
 QuestDB Enterprise 5.0 every version of a partition has its own object key; both
 the new keys and the Hive-style keys of older partitions are supported.

@@ -26,6 +26,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.UpdateProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -106,18 +107,84 @@ public final class QuestDbToIceberg {
     }
   }
 
+  // Table properties that tie an Iceberg table to its QuestDB table, so --reconcile can follow a
+  // RENAME TABLE (QuestDB keeps the directory and the object keys) and spot a DROP TABLE. Both
+  // registration tools (this one and the Python one) write them, and both reconcile every table
+  // carrying them: renames and drops are catalog operations that do not depend on which tool syncs
+  // the table. Only tables marked TAG_BY = REGISTERED_BY, with a TAG_DIR, are ever renamed or dropped.
+  // TAG_SUFFIX is what the table's name adds to the QuestDB name (nothing here, `_v2` for the Python
+  // tool), so a rename keeps each table's naming without rewriting its metadata.
+  static final String TAG_DIR = "questdb.table-dir";
+  static final String TAG_SUFFIX = "questdb.name-suffix";
+  static final String TAG_BY = "questdb.registered-by";
+  static final String REGISTERED_BY = "questdb";
+  static final String NAME_SUFFIX = "";
+
   public static void main(String[] argv) throws Exception {
     Args a = Args.parse(argv);
     applyProfile(a.profile);
 
-    TableIdentifier id = TableIdentifier.of(Namespace.of(a.namespace), a.table);
+    // FileIO for footer reads / metrics (S3FileIO honours the same AWS chain)
+    Map<String, String> ioProps = new HashMap<>();
+    ioProps.put("s3.region", a.region);
+    org.apache.iceberg.aws.s3.S3FileIO io = new org.apache.iceberg.aws.s3.S3FileIO();
+    io.initialize(ioProps);
 
-    // 1) the files that make up the table: QuestDB's current objects, or a listing of --prefix
+    // catalog: local JDBC (SQLite) backend, metadata in the warehouse
+    Map<String, String> catProps = new HashMap<>();
+    catProps.put(CatalogProperties.URI, jdbcUri(a.catalogDb));
+    catProps.put(CatalogProperties.WAREHOUSE_LOCATION, a.warehouse);
+    catProps.put(CatalogProperties.FILE_IO_IMPL, "org.apache.iceberg.aws.s3.S3FileIO");
+    catProps.put("s3.region", a.region);
+    JdbcCatalog catalog = new JdbcCatalog();
+    catalog.initialize("iceberg", catProps);
+    if (catalog instanceof SupportsNamespaces sn) {
+      Namespace ns = Namespace.of(a.namespace);
+      if (!sn.namespaceExists(ns)) {
+        sn.createNamespace(ns);
+      }
+    }
+
+    int failures = 0;
+    if (a.reconcile || a.allTables) {
+      failures += reconcile(a, catalog);
+      if (!a.allTables && a.table == null && a.prefix == null) {
+        System.exit(failures == 0 ? 0 : 1);
+      }
+    }
+
+    if (a.allTables) {
+      // Every QuestDB table with cold partitions. One table failing does not stop the others.
+      for (String t : new TreeSet<>(ColdPartitions.fetchTableDirs(a.questdb).values())) {
+        try {
+          List<ColdPartition> partitions = ColdPartitions.fetch(a.questdb, t);
+          if (partitions.isEmpty()) {
+            continue;
+          }
+          System.out.println("\n===== QuestDB table " + t + ": " + ColdPartitions.summarize(partitions) + " =====");
+          Map<String, ColdPartition> wanted =
+              ColdPartitions.currentFiles(partitions, ColdPartitions.rootUri(a.bucket, a.root));
+          if (wanted.isEmpty() && !a.allowEmpty) {
+            System.out.println("no registrable files yet; skipped");
+            continue;
+          }
+          syncTable(a, catalog, io, t, wanted, ColdPartitions.tableDirOf(partitions));
+        } catch (Exception e) {
+          failures++;
+          System.out.println("FAILED " + t + ": " + e.getMessage());
+        }
+      }
+      System.exit(failures == 0 ? 0 : 1);
+    }
+
+    // a single table: QuestDB's current objects, or a listing of --prefix
     Map<String, ColdPartition> wanted;
+    String tableDir = null;
     if (a.root != null) {
       List<ColdPartition> partitions = ColdPartitions.fetch(a.questdb, a.table);
       System.out.println("QuestDB table " + a.table + ": " + ColdPartitions.summarize(partitions));
       wanted = ColdPartitions.currentFiles(partitions, ColdPartitions.rootUri(a.bucket, a.root));
+      tableDir = ColdPartitions.tableDirOf(partitions);
     } else {
       wanted = ColdPartitions.listedFiles(listParquet(a.bucket, a.prefix, a.region));
       System.out.println("s3://" + a.bucket + "/" + a.prefix.replaceAll("^/+|/+$", "") + "/: "
@@ -128,35 +195,38 @@ public final class QuestDbToIceberg {
           + "(check --table / --prefix, or pass --allow-empty to empty the Iceberg table).");
       System.exit(1);
     }
-
-    // FileIO for footer reads / metrics (S3FileIO honours the same AWS chain)
-    Map<String, String> ioProps = new HashMap<>();
-    ioProps.put("s3.region", a.region);
-    org.apache.iceberg.aws.s3.S3FileIO io = new org.apache.iceberg.aws.s3.S3FileIO();
-    io.initialize(ioProps);
-
-    // 2) catalog: local JDBC (SQLite) backend, metadata in the warehouse
-    Map<String, String> catProps = new HashMap<>();
-    catProps.put(CatalogProperties.URI, jdbcUri(a.catalogDb));
-    catProps.put(CatalogProperties.WAREHOUSE_LOCATION, a.warehouse);
-    catProps.put(CatalogProperties.FILE_IO_IMPL, "org.apache.iceberg.aws.s3.S3FileIO");
-    catProps.put("s3.region", a.region);
-    JdbcCatalog catalog = new JdbcCatalog();
-    catalog.initialize("iceberg", catProps);
-
-    if (catalog instanceof SupportsNamespaces sn) {
-      Namespace ns = Namespace.of(a.namespace);
-      if (!sn.namespaceExists(ns)) {
-        sn.createNamespace(ns);
-      }
+    Table table = syncTable(a, catalog, io, a.table, wanted, tableDir);
+    if (table != null && !a.dryRun) {
+      printSummary(table, a.sampleRows);
     }
+    System.exit(failures == 0 ? 0 : 1);
+  }
 
+  /** Properties every sync keeps on the table: gc.enabled=false, plus the QuestDB tags. */
+  static Map<String, String> managedProperties(String tableName, String tableDir) {
+    // With gc.enabled=false, snapshot expiry refuses to run instead of deleting data files no
+    // snapshot references any more. Every file this tool removes is still QuestDB's object (in its
+    // garbage collection grace period, or pinned by a QuestDB backup), so Iceberg must never delete it.
+    Map<String, String> props = new LinkedHashMap<>();
+    props.put(TableProperties.GC_ENABLED, "false");
+    if (tableDir != null) {
+      props.put(TAG_DIR, tableDir);
+      props.put(TAG_SUFFIX, NAME_SUFFIX);
+      props.put(TAG_BY, REGISTERED_BY);
+    }
+    return props;
+  }
+
+  /** Make one Iceberg table reference exactly {@code wanted}. Returns the table, or null if none exists. */
+  static Table syncTable(Args a, JdbcCatalog catalog, FileIO io, String tableName,
+      Map<String, ColdPartition> wanted, String tableDir) throws IOException {
+    TableIdentifier id = TableIdentifier.of(Namespace.of(a.namespace), tableName);
     if (a.rebuild && !a.dryRun && catalog.tableExists(id)) {
       System.out.println("--rebuild: dropping existing Iceberg table (S3 data left intact)");
       catalog.dropTable(id, false); // drop, not purge
     }
 
-    // 3) plan: diff QuestDB's current objects against the registered files
+    // plan: diff QuestDB's current objects against the registered files
     Table table = catalog.tableExists(id) ? catalog.loadTable(id) : null;
     Map<String, DataFile> registered = registeredFiles(table);
     List<String> toAdd = new ArrayList<>(new TreeSet<>(wanted.keySet()));
@@ -176,69 +246,151 @@ public final class QuestDbToIceberg {
     }
     if (a.dryRun) {
       System.out.println("--dry-run: nothing committed");
-      return;
+      return table;
     }
-    // With gc.enabled=false, snapshot expiry refuses to run instead of deleting data files no
-    // snapshot references any more. Every file this tool removes is still QuestDB's object (in its
-    // garbage collection grace period, or pinned by a QuestDB backup), so Iceberg must never delete it.
-    if (table != null && !"false".equals(table.properties().get(TableProperties.GC_ENABLED))) {
-      table.updateProperties().set(TableProperties.GC_ENABLED, "false").commit();
-      System.out.println("set " + TableProperties.GC_ENABLED + "=false (protects QuestDB's files from snapshot expiry)");
+
+    Map<String, String> props = managedProperties(tableName, tableDir);
+    if (table != null) {
+      UpdateProperties update = table.updateProperties();
+      List<String> changed = new ArrayList<>();
+      props.forEach((k, v) -> {
+        if (!v.equals(table.properties().get(k))) {
+          update.set(k, v);
+          changed.add(k);
+        }
+      });
+      if (!changed.isEmpty()) {
+        update.commit();
+        System.out.println("set " + String.join(", ", changed));
+      }
     }
 
     if (toAdd.isEmpty() && toRemove.isEmpty()) {
-      System.out.println("nothing to do; table is up to date");
-    } else {
-      // QuestDB open source embeds 0-based Parquet field IDs; Iceberg reads such files by ID, which
-      // would not match the table's IDs. Refuse rather than register columns that bind wrongly.
-      for (String path : toAdd) {
-        if (hasFieldIds(readParquetSchema(io, path))) {
-          System.err.println(path + " embeds Parquet field IDs, which Iceberg cannot register in place. QuestDB "
-              + "open source writes them into its Parquet (FORMAT PARQUET tables, CONVERT PARTITION TO PARQUET, "
-              + "REST exports). Copy the partitions with python/copy_without_field_ids.py instead.");
-          System.exit(1);
-        }
+      System.out.println(table == null ? "nothing to register and no Iceberg table yet; nothing created"
+          : "nothing to do; table is up to date");
+      return table;
+    }
+    // QuestDB open source embeds 0-based Parquet field IDs; Iceberg reads such files by ID, which
+    // would not match the table's IDs. Refuse rather than register columns that bind wrongly.
+    for (String path : toAdd) {
+      if (hasFieldIds(readParquetSchema(io, path))) {
+        throw new IllegalStateException(path + " embeds Parquet field IDs, which Iceberg cannot register in "
+            + "place. QuestDB open source writes them into its Parquet (FORMAT PARQUET tables, CONVERT "
+            + "PARTITION TO PARQUET, REST exports). Copy the partitions with python/copy_without_field_ids.py "
+            + "instead.");
       }
-      // 4) build the Iceberg schema from one file (uuid logical -> uuid, ns -> timestamp_ns or us)
-      String sample = toAdd.isEmpty() ? new TreeSet<>(wanted.keySet()).first() : toAdd.get(0);
-      MessageType parquetSchema = readParquetSchema(io, sample);
-      boolean sourceHasNs = hasNanoTimestamp(parquetSchema);
+    }
+    // build the Iceberg schema from one file (uuid logical -> uuid, ns -> timestamp_ns or us)
+    String sample = toAdd.isEmpty() ? new TreeSet<>(wanted.keySet()).first() : toAdd.get(0);
+    MessageType parquetSchema = readParquetSchema(io, sample);
+    boolean sourceHasNs = hasNanoTimestamp(parquetSchema);
 
-      if (table == null) {
-        Schema schema = buildSchema(parquetSchema, a.mode);
-        String formatVersion = (a.mode == TsMode.V2) ? "2" : "3";
-        System.out.println("\n--- inferred iceberg schema (mode " + a.mode + ", format-version " + formatVersion + ") ---");
-        System.out.println(schema);
-        PartitionSpec spec = PartitionSpec.builderFor(schema).hour(a.tsCol).build();
-        Map<String, String> tableProps = new HashMap<>();
-        tableProps.put(TableProperties.FORMAT_VERSION, formatVersion);
-        tableProps.put(TableProperties.GC_ENABLED, "false");
-        table = catalog.createTable(id, schema, spec, tableProps);
-        // QuestDB files carry no Iceberg field IDs, so reads must fall back to a
-        // name mapping. Build it from the COMMITTED schema (table.schema()), not the
-        // pre-commit `schema`: createTable reassigns fresh field IDs, and the
-        // renumbering hits nested list/map element IDs in particular. A mapping
-        // built from the pre-commit schema would point those nested columns at
-        // stale IDs, so they bind to nothing and read back as all-null (top-level
-        // scalar IDs happen to survive, which is why only nested columns break).
-        table.updateProperties()
-            .set(TableProperties.DEFAULT_NAME_MAPPING,
-                NameMappingParser.toJson(MappingUtil.create(table.schema())))
-            .commit();
-        System.out.println("created " + id);
-      }
-
-      Set<Integer> suppressBounds = nanoBoundsToSuppress(parquetSchema, table.schema(), sourceHasNs, table);
-      List<DataFile> newFiles = new ArrayList<>();
-      for (String path : toAdd) {
-        newFiles.add(dataFile(table, io, path, wanted.get(path), a.tsCol, suppressBounds));
-      }
-      commit(table, newFiles, toRemove, registered);
-      System.out.println("committed: added " + toAdd.size() + ", removed " + toRemove.size());
+    Table target = table;
+    if (target == null) {
+      Schema schema = buildSchema(parquetSchema, a.mode);
+      String formatVersion = (a.mode == TsMode.V2) ? "2" : "3";
+      System.out.println("\n--- inferred iceberg schema (mode " + a.mode + ", format-version " + formatVersion + ") ---");
+      System.out.println(schema);
+      PartitionSpec spec = PartitionSpec.builderFor(schema).hour(a.tsCol).build();
+      Map<String, String> tableProps = new HashMap<>(props);
+      tableProps.put(TableProperties.FORMAT_VERSION, formatVersion);
+      target = catalog.createTable(id, schema, spec, tableProps);
+      // QuestDB files carry no Iceberg field IDs, so reads must fall back to a
+      // name mapping. Build it from the COMMITTED schema (table.schema()), not the
+      // pre-commit `schema`: createTable reassigns fresh field IDs, and the
+      // renumbering hits nested list/map element IDs in particular. A mapping
+      // built from the pre-commit schema would point those nested columns at
+      // stale IDs, so they bind to nothing and read back as all-null (top-level
+      // scalar IDs happen to survive, which is why only nested columns break).
+      target.updateProperties()
+          .set(TableProperties.DEFAULT_NAME_MAPPING,
+              NameMappingParser.toJson(MappingUtil.create(target.schema())))
+          .commit();
+      System.out.println("created " + id);
     }
 
-    // 5) validation
-    table.refresh();
+    Set<Integer> suppressBounds = nanoBoundsToSuppress(parquetSchema, target.schema(), sourceHasNs, target);
+    List<DataFile> newFiles = new ArrayList<>();
+    for (String path : toAdd) {
+      newFiles.add(dataFile(target, io, path, wanted.get(path), a.tsCol, suppressBounds));
+    }
+    commit(target, newFiles, toRemove, registered);
+    System.out.println("committed: added " + toAdd.size() + ", removed " + toRemove.size());
+    target.refresh();
+    return target;
+  }
+
+  /**
+   * Follow QuestDB renames and drops for every QuestDB-registered Iceberg table in the namespace. A
+   * table is matched to QuestDB by its directory (TAG_DIR), which RENAME TABLE keeps, whichever tool
+   * registered it. Renamed in QuestDB: the Iceberg table is renamed too (metadata only), keeping its own
+   * naming ({@code t} -> {@code new} here, {@code t_v2} -> {@code new_v2} for a Python table). Gone from
+   * QuestDB: dropped without purge with --drop-missing, otherwise only reported. Returns the number of
+   * problems (conflicts, refusals).
+   */
+  static int reconcile(Args a, JdbcCatalog catalog) throws InterruptedException {
+    Map<String, String> dirs = ColdPartitions.fetchTableDirs(a.questdb);
+    Namespace ns = Namespace.of(a.namespace);
+    int problems = 0;
+    List<Table> managed = new ArrayList<>();
+    List<TableIdentifier> managedIds = new ArrayList<>();
+    for (TableIdentifier id : catalog.listTables(ns)) {
+      Table t = catalog.loadTable(id);
+      if (REGISTERED_BY.equals(t.properties().get(TAG_BY)) && t.properties().get(TAG_DIR) != null) {
+        managed.add(t);
+        managedIds.add(id);
+      }
+    }
+    System.out.println("reconcile: " + managed.size() + " QuestDB-registered Iceberg tables in " + a.namespace
+        + ", " + dirs.size() + " QuestDB tables");
+    for (int i = 0; i < managed.size(); i++) {
+      TableIdentifier id = managedIds.get(i);
+      Map<String, String> p = managed.get(i).properties();
+      String dir = p.get(TAG_DIR);
+      String suffix = p.get(TAG_SUFFIX);
+      if (dirs.containsKey(dir)) {
+        if (suffix == null) {
+          System.out.println("  ! " + id + ": has no " + TAG_SUFFIX + " property; sync it once so renames "
+              + "can be followed");
+          problems++;
+          continue;
+        }
+        // expected name: QuestDB's current name plus the table's own suffix (a Python table is <name>_v2)
+        String current = dirs.get(dir);
+        TableIdentifier target = TableIdentifier.of(ns, current + suffix);
+        if (target.equals(id)) {
+          continue;
+        }
+        if (catalog.tableExists(target)) {
+          System.out.println("  ! " + id + ": QuestDB table is now " + current + ", but " + target
+              + " already exists; not renamed");
+          problems++;
+          continue;
+        }
+        System.out.println("  ~ " + id + " -> " + target + "  (QuestDB table " + dir + " is now " + current + ")");
+        if (!a.dryRun) {
+          catalog.renameTable(id, target); // catalog only: the table's metadata is not rewritten
+        }
+      } else if (dirs.isEmpty()) {
+        System.out.println("  ! " + id + ": QuestDB listed no tables at all; refusing to treat it as dropped");
+        problems++;
+      } else if (a.dropMissing) {
+        System.out.println("  - " + id + ": QuestDB table " + dir + " no longer exists; dropping (no purge)");
+        if (!a.dryRun) {
+          catalog.dropTable(id, false); // metadata only: the objects are QuestDB's
+        }
+      } else {
+        System.out.println("  ? " + id + ": QuestDB table " + dir + " no longer exists; "
+            + "pass --drop-missing to drop the Iceberg table");
+      }
+    }
+    if (a.dryRun) {
+      System.out.println("--dry-run: nothing changed");
+    }
+    return problems;
+  }
+
+  static void printSummary(Table table, int sampleRows) throws IOException {
     System.out.println("\n--- iceberg table ---");
     System.out.println("schema:\n" + table.schema());
     System.out.println("partition spec:\n" + table.spec());
@@ -262,13 +414,13 @@ public final class QuestDbToIceberg {
       System.out.println("  " + p);
     }
 
-    if (a.sampleRows > 0) {
-      System.out.println("\n--- " + a.sampleRows + " sample rows ---");
+    if (sampleRows > 0) {
+      System.out.println("\n--- " + sampleRows + " sample rows ---");
       int n = 0;
       try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
         for (Record r : rows) {
           System.out.println(r);
-          if (++n >= a.sampleRows) {
+          if (++n >= sampleRows) {
             break;
           }
         }
@@ -566,6 +718,9 @@ public final class QuestDbToIceberg {
     boolean rebuild = false;
     boolean dryRun = false;
     boolean allowEmpty = false;
+    boolean allTables = false;
+    boolean reconcile = false;
+    boolean dropMissing = false;
 
     static Args parse(String[] argv) {
       Args a = new Args();
@@ -588,27 +743,52 @@ public final class QuestDbToIceberg {
           case "--rebuild" -> a.rebuild = true;
           case "--dry-run" -> a.dryRun = true;
           case "--allow-empty" -> a.allowEmpty = true;
+          case "--all-tables" -> a.allTables = true;
+          case "--reconcile" -> a.reconcile = true;
+          case "--drop-missing" -> a.dropMissing = true;
           default -> {
             System.err.println("unknown argument: " + k);
             System.exit(2);
           }
         }
       }
-      require(a.bucket, "--bucket");
       require(a.region, "--region");
-      if ((a.root == null) == (a.prefix == null)) {
-        System.err.println("pass exactly one source: --root (QuestDB Enterprise cold storage, via "
-            + "table_cold_partitions()) or --prefix (Parquet you copied yourself)");
-        System.exit(2);
-      }
-      if (a.root != null) {
-        require(a.questdb, "--questdb (or the QDB_CLIENT_CONF environment variable)");
-        require(a.table, "--table");
-      } else if (a.table == null) {
-        a.table = ColdPartitions.tableNameFromPrefix(a.prefix);
-      }
       require(a.warehouse, "--warehouse");
+      boolean syncing = a.table != null || a.allTables || a.prefix != null;
+      if (a.reconcile && !syncing) {
+        require(a.questdb, "--questdb (or the QDB_CLIENT_CONF environment variable)");
+        return a;
+      }
+      require(a.bucket, "--bucket");
+      if ((a.root == null) == (a.prefix == null)) {
+        fail("pass exactly one source: --root (QuestDB Enterprise cold storage, via "
+            + "table_cold_partitions()) or --prefix (Parquet you copied yourself)");
+      }
+      if (a.allTables && a.table != null) {
+        fail("pass --table or --all-tables, not both");
+      }
+      if (a.prefix != null) {
+        if (a.allTables || a.reconcile) {
+          fail("--all-tables and --reconcile need the QuestDB source (--root)");
+        }
+        if (a.table == null) {
+          a.table = ColdPartitions.tableNameFromPrefix(a.prefix);
+        }
+      } else {
+        require(a.questdb, "--questdb (or the QDB_CLIENT_CONF environment variable)");
+        if (a.table == null && !a.allTables) {
+          fail("with --root, pass --table or --all-tables");
+        }
+      }
+      if (a.allTables && a.rebuild) {
+        fail("--rebuild works on one --table at a time");
+      }
       return a;
+    }
+
+    private static void fail(String message) {
+      System.err.println(message);
+      System.exit(2);
     }
 
     private static void require(String v, String name) {
